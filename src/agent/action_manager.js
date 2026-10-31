@@ -25,10 +25,15 @@ export class ActionManager {
 
     async stop() {
         if (!this.executing) return;
+        // mineflayer's window waits (crafting, chests, furnaces) only give up after
+        // their own 20 s timeout, and nothing can cancel them earlier; a stop that
+        // lands in one must outlast it, or the process is killed (async run 01:
+        // MCT_C crafted at an out-of-reach table and was killed at 10 s).
         const timeout = setTimeout(() => {
-            this.agent.cleanKill('Code execution refused stop after 10 seconds. Killing process.');
-        }, 10000);
+            this.agent.cleanKill('Code execution refused stop after 25 seconds. Killing process.');
+        }, 25000);
         const started = Date.now();
+        let reported = false;
         while (this.executing) {
             // pathfinder.stop() only takes effect at the next path node; a bot stuck
             // between nodes (run 08: jumping in place for 45 s) never reaches one, so
@@ -36,6 +41,13 @@ export class ActionManager {
             // period, cancel the goal outright, which stops at once and rejects goto().
             this.agent.requestInterrupt(Date.now() - started > 1500);
             console.log('waiting for code to finish executing...');
+            // a stop this slow is on its way to the 25 s kill; say where it is stuck
+            if (!reported && Date.now() - started > 5000) {
+                reported = true;
+                const where = this.agent.bot?.skillStep || 'unknown';
+                console.warn(`Stop has waited 5 s; ${this.currentActionLabel} is at: ${where}`);
+                this.agent.telemetry?.emit('action.stop_slow', { action: this.currentActionLabel, step: where });
+            }
             await new Promise(resolve => setTimeout(resolve, 300));
         }
         clearTimeout(timeout);

@@ -4,6 +4,54 @@ import pf from 'mineflayer-pathfinder';
 import Vec3 from 'vec3';
 import settings from "../../../settings.js";
 
+// Pathfinder movements for every skill. pathfinder 2.4.5 only avoids fire,
+// cobwebs and lava: pointed_dripstone has a 'block' bounding box, so it counts as
+// a floor and the bot walks or drops onto it (async run 13: MCT_B was impaled on
+// a stalagmite at (18, 83, 7) on its second pass through the same tunnel).
+// Four rules, because the pathfinder reaches the cell four ways:
+// - blocksToAvoid: the bot's body never enters the dripstone cell;
+// - a step exclusion: no walk, jump or parkour move ends standing on it;
+// - the drop-down landing: getMoveDropDown and getMoveDown take their landing
+//   cell from getLandingBlock and never check exclusions for it, so a drop onto
+//   a stalagmite is refused there;
+// - parkour jumps, which never check the cell they land in: moves that end on
+//   top of a stalagmite are dropped from the neighbor list.
+// Path checks must use success paths and the move's own (floored) cell: the
+// path the bot follows is post-processed onto block tops, so standing on the
+// tip at (18, 83, 7) shows as (18.44, 83.69, 7.44).
+export function makeMovements(bot) {
+    const movements = new pf.Movements(bot);
+    avoidHazards(bot, movements);
+    return movements;
+}
+
+export function avoidHazards(bot, movements) {
+    if (!movements || movements._hazardsAvoided) return movements;
+    movements._hazardsAvoided = true;
+    const dripstone = bot.registry?.blocksByName?.pointed_dripstone?.id;
+    if (dripstone == null) return movements;
+    movements.blocksToAvoid.add(dripstone);
+    movements.exclusionAreasStep.push(block => {
+        const below = block.position && bot.blockAt(block.position.offset(0, -1, 0), false);
+        return below?.type === dripstone ? 100 : 0;
+    });
+    const getLandingBlock = movements.getLandingBlock.bind(movements);
+    movements.getLandingBlock = (node, dir) => {
+        const landing = getLandingBlock(node, dir);
+        return landing && movements.exclusionStep(landing) >= 100 ? null : landing;
+    };
+    // Parkour jumps add the step exclusion for the cells they pass, but not for
+    // the cell they land in, so a jump onto the stalagmite slipped through all
+    // of the above (live check 2026-10-31: (18,84,5) -> (18,84,7), cost 1).
+    // Drop any move that ends standing on a stalagmite, whatever its kind.
+    const getNeighbors = movements.getNeighbors.bind(movements);
+    movements.getNeighbors = node => getNeighbors(node).filter(move => {
+        const below = bot.blockAt(new Vec3(move.x, move.y - 1, move.z), false);
+        return below?.type !== dripstone;
+    });
+    return movements;
+}
+
 const blockPlaceDelay = settings.block_place_delay == null ? 0 : settings.block_place_delay;
 const useDelay = blockPlaceDelay > 0;
 
@@ -131,6 +179,17 @@ export async function craftRecipe(bot, itemName, num=1) {
     
     if (craftingTable && bot.entity.position.distanceTo(craftingTable.position) > 4) {
         await goToNearestBlock(bot, 'crafting_table', 4, craftingTableRange);
+        // Stopped on the way, or the table is still out of reach: crafting now
+        // waits 20 s for a window that never opens. In async run 01 unstuck
+        // interrupted MCT_C's walk to a table 12 blocks off, crafting went ahead,
+        // and the stop request timed out and killed the process.
+        if (bot.interrupt_code) return false;
+        const eye = bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0);
+        if (eye.distanceTo(craftingTable.position.offset(0.5, 0.5, 0.5)) > 6) { // server interaction range
+            log(bot, `Could not reach the crafting table at ${craftingTable.position}.`);
+            if (placedTable) await collectBlock(bot, 'crafting_table', 1);
+            return false;
+        }
     }
 
     const recipe = recipes[0];
@@ -406,6 +465,7 @@ export async function attackEntity(bot, entity, kill=true) {
         await bot.attack(entity);
     }
     else {
+        avoidHazards(bot, bot.pvp.movements); // pvp paths with its own Movements
         bot.pvp.attack(entity);
         while (world.getNearbyEntities(bot, 24).includes(entity)) {
             await new Promise(resolve => setTimeout(resolve, 1000));
@@ -437,17 +497,18 @@ export async function defendSelf(bot, range=9) {
         await equipHighestAttack(bot);
         if (bot.entity.position.distanceTo(enemy.position) >= 4 && enemy.name !== 'creeper' && enemy.name !== 'phantom') {
             try {
-                bot.pathfinder.setMovements(new pf.Movements(bot));
+                bot.pathfinder.setMovements(makeMovements(bot));
                 await bot.pathfinder.goto(new pf.goals.GoalFollow(enemy, 3.5), true);
             } catch (err) {/* might error if entity dies, ignore */}
         }
         if (bot.entity.position.distanceTo(enemy.position) <= 2) {
             try {
-                bot.pathfinder.setMovements(new pf.Movements(bot));
+                bot.pathfinder.setMovements(makeMovements(bot));
                 let inverted_goal = new pf.goals.GoalInvert(new pf.goals.GoalFollow(enemy, 2));
                 await bot.pathfinder.goto(inverted_goal, true);
             } catch (err) {/* might error if entity dies, ignore */}
         }
+        avoidHazards(bot, bot.pvp.movements);
         bot.pvp.attack(enemy);
         attacked = true;
         await new Promise(resolve => setTimeout(resolve, 500));
@@ -495,7 +556,7 @@ export async function collectBlock(bot, blockType, num=1, exclude=null) {
 
     let collected = 0;
 
-    const movements = new pf.Movements(bot);
+    const movements = makeMovements(bot);
     movements.dontMineUnderFallingBlock = false;
     movements.dontCreateFlow = true;
 
@@ -503,6 +564,11 @@ export async function collectBlock(bot, blockType, num=1, exclude=null) {
     const unsafeBlocks = ['obsidian'];
 
     for (let i=0; i<num; i++) {
+        // a stop must end the loop wherever it lands (async run 13: MCT_B kept
+        // collecting after !stop and was killed 25 s later)
+        if (bot.interrupt_code)
+            break;
+        bot.skillStep = `collectBlock ${blockType}: find block`;
         let blocks = world.getNearestBlocksWhere(bot, block => {
             if (!blocktypes.includes(block.name)) {
                 return false;
@@ -530,6 +596,7 @@ export async function collectBlock(bot, blockType, num=1, exclude=null) {
             break;
         }
         const block = blocks[0];
+        bot.skillStep = `collectBlock ${blockType}: equip tool`;
         await bot.tool.equipForBlock(block);
         if (isLiquid) {
             const bucket = bot.inventory.findInventoryItem('bucket');
@@ -556,6 +623,9 @@ export async function collectBlock(bot, blockType, num=1, exclude=null) {
                 success = true;
             }
             else {
+                bot.skillStep = `collectBlock ${blockType}: collectBlock.collect at ${block.position}`;
+                // the plugin paths with its own Movements
+                avoidHazards(bot, bot.collectBlock.movements);
                 await bot.collectBlock.collect(block);
                 success = true;
             }
@@ -570,6 +640,9 @@ export async function collectBlock(bot, blockType, num=1, exclude=null) {
             }
             else {
                 log(bot, `Failed to collect ${blockType}: ${err}.`);
+                // `continue` would skip the interrupt check below
+                if (bot.interrupt_code)
+                    break;
                 continue;
             }
         }
@@ -577,6 +650,7 @@ export async function collectBlock(bot, blockType, num=1, exclude=null) {
         if (bot.interrupt_code)
             break;  
     }
+    bot.skillStep = null;
     log(bot, `Collected ${collected} ${blockType}.`);
     return collected > 0;
 }
@@ -594,7 +668,7 @@ export async function pickupNearbyItems(bot) {
     let nearestItem = getNearestItem(bot);
     let pickedUp = 0;
     while (nearestItem) {
-        let movements = new pf.Movements(bot);
+        let movements = makeMovements(bot);
         movements.canDig = false;
         bot.pathfinder.setMovements(movements);
         await goToGoal(bot, new pf.goals.GoalFollow(nearestItem, 1));
@@ -636,7 +710,7 @@ export async function breakBlockAt(bot, x, y, z) {
 
         if (bot.entity.position.distanceTo(block.position) > 4.5) {
             let pos = block.position;
-            let movements = new pf.Movements(bot);
+            let movements = makeMovements(bot);
             movements.canPlaceOn = false;
             movements.allow1by1towers = false;
             bot.pathfinder.setMovements(movements);
@@ -820,7 +894,7 @@ export async function placeBlock(bot, blockType, x, y, z, placeOn='bottom', dont
         const before = pos.floored();
         let goal = new pf.goals.GoalNear(targetBlock.position.x, targetBlock.position.y, targetBlock.position.z, 2);
         let inverted_goal = new pf.goals.GoalInvert(goal);
-        bot.pathfinder.setMovements(new pf.Movements(bot));
+        bot.pathfinder.setMovements(makeMovements(bot));
         await bot.pathfinder.goto(inverted_goal);
         // Code that placed blocks around the bot's old position is now off by this move.
         const after = bot.entity.position.floored();
@@ -830,7 +904,7 @@ export async function placeBlock(bot, blockType, x, y, z, placeOn='bottom', dont
     if (bot.entity.position.distanceTo(targetBlock.position) > 4.5) {
         // too far
         let pos = targetBlock.position;
-        let movements = new pf.Movements(bot);
+        let movements = makeMovements(bot);
         bot.pathfinder.setMovements(movements);
         await goToGoal(bot, new pf.goals.GoalNear(pos.x, pos.y, pos.z, 4));
     }
@@ -1063,7 +1137,8 @@ export async function consume(bot, itemName="") {
 
 export async function giveToPlayer(bot, itemType, username, num=1) {
     /**
-     * Give one of the specified item to the specified player
+     * Drop the specified items near the player for them to pick up. This is not
+     * a direct inventory transfer; another nearby player may collect the drop.
      * @param {MinecraftBot} bot, reference to the minecraft bot.
      * @param {string} itemType, the name of the item to give.
      * @param {string} username, the username of the player to give the item to.
@@ -1076,14 +1151,13 @@ export async function giveToPlayer(bot, itemType, username, num=1) {
         log(bot, `You cannot give items to yourself.`);
         return false;
     }
-    let player = bot.players[username].entity
+    let player = bot.players[username]?.entity // no entry while that player is offline or reconnecting
     if (!player) {
         log(bot, `Could not find ${username}.`);
         return false;
     }
     await goToPlayer(bot, username, 3);
     // if we are 2 below the player
-    log(bot, bot.entity.position.y, player.position.y);
     if (bot.entity.position.y < player.position.y - 1) {
         await goToPlayer(bot, username, 1);
     }
@@ -1109,29 +1183,62 @@ export async function giveToPlayer(bot, itemType, username, num=1) {
     }
 
     await bot.lookAt(player.position);
-    if (await discard(bot, itemType, num)) {
-        let given = false;
-        bot.once('playerCollect', (collector, collected) => {
-            console.log(collected.name);
-            if (collector.username === username) {
-                log(bot, `${username} received ${itemType}.`);
-                given = true;
-            }
-        });
-        let start = Date.now();
-        while (!given && !bot.interrupt_code) {
-            await new Promise(resolve => setTimeout(resolve, 500));
-            if (given) {
-                return true;
-            }
-            if (Date.now() - start > 3000) {
-                break;
-            }
+    // The items are thrown on the ground and the receiver must pick them up.
+    // Watch the item entities that this toss creates, and see who collects each.
+    // The old check took the first pickup by anyone within 3 s: async run 15
+    // reported two gives as failed that MCT_C did receive (in 4 s and in 70 s),
+    // and MCT_A told the team "Give failed" both times.
+    const dropped = new Map(); // entity id -> item entity
+    const onDrop = entity => {
+        const it = entity.getDroppedItem?.();
+        if (it?.name === itemType && entity.position.distanceTo(bot.entity.position) < 4) dropped.set(entity.id, entity);
+    };
+    const collected = {}; // collector name -> how many
+    const onCollect = (collector, item) => {
+        if (!dropped.has(item.id)) return;
+        dropped.delete(item.id);
+        const who = collector?.username || collector?.name || 'something';
+        collected[who] = (collected[who] || 0) + (item.getDroppedItem?.()?.count || 1);
+    };
+    bot.on('itemDrop', onDrop);
+    bot.on('playerCollect', onCollect);
+    try {
+        if (!await discard(bot, itemType, num)) return false;
+        const where = bot.entity.position.floored();
+        // Step back before the pickup delay (2 s) ends, or the giver collects its
+        // own toss: the live check had MCT_Giver pick up all of it twice. The
+        // items fly toward the receiver, so back away from the receiver.
+        bot.pathfinder.setMovements(makeMovements(bot));
+        await Promise.race([
+            bot.pathfinder.goto(new pf.goals.GoalInvert(new pf.goals.GoalNear(player.position.x, player.position.y, player.position.z, 7))).catch(() => {}),
+            new Promise(resolve => setTimeout(resolve, 1800)),
+        ]);
+        bot.pathfinder.stop();
+        // tell the receiver, so it knows to pick them up (it may have item_collecting off)
+        bot.notifyGive?.(username, `${bot.username} dropped ${num} ${itemType} for you at (${where.x}, ${where.y}, ${where.z}). Pick them up: stand on them, or keep item_collecting on.`);
+        // a dropped item cannot be picked up for 2 s, and the receiver may need to walk over
+        const start = Date.now();
+        while (!bot.interrupt_code && Date.now() - start < GIVE_WAIT_MS && !(collected[username] && dropped.size === 0))
+            await new Promise(resolve => setTimeout(resolve, 250));
+        const got = collected[username] || 0;
+        const others = Object.entries(collected).filter(([who]) => who !== username);
+        const left = [...dropped.values()].filter(e => e.isValid);
+        if (got > 0) log(bot, `${username} received ${got} ${itemType}.`);
+        for (const [who, n] of others) log(bot, `${who} picked up ${n} ${itemType} instead of ${username}.`);
+        if (left.length) {
+            const p = left[0].position.floored();
+            log(bot, `${left.reduce((n, e) => n + (e.getDroppedItem?.()?.count || 1), 0)} ${itemType} still on the ground at (${p.x}, ${p.y}, ${p.z}); ${username} has not picked them up yet.`);
         }
+        if (got > 0) return true;
+        if (!others.length && !left.length && dropped.size === 0)
+            log(bot, `Could not see whether ${username} received ${itemType}; ask them to check their inventory.`);
+        return false;
+    } finally {
+        bot.off('itemDrop', onDrop);
+        bot.off('playerCollect', onCollect);
     }
-    log(bot, `Failed to give ${itemType} to ${username}, it was never received.`);
-    return false;
 }
+const GIVE_WAIT_MS = 10000;
 
 export async function goToGoal(bot, goal) {
     /**
@@ -1140,7 +1247,7 @@ export async function goToGoal(bot, goal) {
      * @param {pf.goals.Goal} goal, the goal to navigate to.
      **/
 
-    const nonDestructiveMovements = new pf.Movements(bot);
+    const nonDestructiveMovements = makeMovements(bot);
     const dontBreakBlocks = ['glass', 'glass_pane'];
     for (let block of dontBreakBlocks) {
         nonDestructiveMovements.blocksCantBreak.add(mc.getBlockId(block));
@@ -1148,7 +1255,7 @@ export async function goToGoal(bot, goal) {
     nonDestructiveMovements.placeCost = 2;
     nonDestructiveMovements.digCost = 10;
 
-    const destructiveMovements = new pf.Movements(bot);
+    const destructiveMovements = makeMovements(bot);
 
     let final_movements = destructiveMovements;
 
@@ -1379,7 +1486,7 @@ export async function goToPlayer(bot, username, distance=3) {
 
     bot.modes.pause('self_defense');
     bot.modes.pause('cowardice');
-    let player = bot.players[username].entity
+    let player = bot.players[username]?.entity // no entry while that player is offline or reconnecting
     if (!player) {
         log(bot, `Could not find ${username}.`);
         return false;
@@ -1403,11 +1510,11 @@ export async function followPlayer(bot, username, distance=4) {
      * @example
      * await skills.followPlayer(bot, "player");
      **/
-    let player = bot.players[username].entity
+    let player = bot.players[username]?.entity // no entry while that player is offline or reconnecting
     if (!player)
         return false;
 
-    const move = new pf.Movements(bot);
+    const move = makeMovements(bot);
     move.digCost = 10;
     bot.pathfinder.setMovements(move);
     let doorCheckInterval = startDoorInterval(bot);
@@ -1472,10 +1579,10 @@ export async function moveAway(bot, distance) {
     const pos = bot.entity.position;
     let goal = new pf.goals.GoalNear(pos.x, pos.y, pos.z, distance);
     let inverted_goal = new pf.goals.GoalInvert(goal);
-    bot.pathfinder.setMovements(new pf.Movements(bot));
+    bot.pathfinder.setMovements(makeMovements(bot));
 
     if (bot.modes.isOn('cheat')) {
-        const move = new pf.Movements(bot);
+        const move = makeMovements(bot);
         const path = await bot.pathfinder.getPathTo(move, inverted_goal, 10000);
         let last_move = path.path[path.path.length-1];
         if (last_move) {
@@ -1503,7 +1610,7 @@ export async function moveAwayFromEntity(bot, entity, distance=16) {
      **/
     let goal = new pf.goals.GoalFollow(entity, distance);
     let inverted_goal = new pf.goals.GoalInvert(goal);
-    bot.pathfinder.setMovements(new pf.Movements(bot));
+    bot.pathfinder.setMovements(makeMovements(bot));
     await bot.pathfinder.goto(inverted_goal);
     return true;
 }
@@ -1522,7 +1629,7 @@ export async function avoidEnemies(bot, distance=16) {
     while (enemy) {
         const follow = new pf.goals.GoalFollow(enemy, distance+1); // move a little further away
         const inverted_goal = new pf.goals.GoalInvert(follow);
-        bot.pathfinder.setMovements(new pf.Movements(bot));
+        bot.pathfinder.setMovements(makeMovements(bot));
         bot.pathfinder.setGoal(inverted_goal, true);
         await new Promise(resolve => setTimeout(resolve, 500));
         enemy = world.getNearestEntityWhere(bot, entity => mc.isHostile(entity), distance);
@@ -1686,7 +1793,7 @@ export async function tillAndSow(bot, x, y, z, seedType=null) {
     // if distance is too far, move to the block
     if (bot.entity.position.distanceTo(block.position) > 4.5) {
         let pos = block.position;
-        bot.pathfinder.setMovements(new pf.Movements(bot));
+        bot.pathfinder.setMovements(makeMovements(bot));
         await goToGoal(bot, new pf.goals.GoalNear(pos.x, pos.y, pos.z, 4));
     }
     if (block.name !== 'farmland') {
@@ -1731,7 +1838,7 @@ export async function activateNearestBlock(bot, type) {
     }
     if (bot.entity.position.distanceTo(block.position) > 4.5) {
         let pos = block.position;
-        bot.pathfinder.setMovements(new pf.Movements(bot));
+        bot.pathfinder.setMovements(makeMovements(bot));
         await goToGoal(bot, new pf.goals.GoalNear(pos.x, pos.y, pos.z, 4));
     }
     await bot.activateBlock(block);
