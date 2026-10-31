@@ -211,28 +211,38 @@ export class Prompter {
         this.last_prompt_time = Date.now();
     }
 
-    async promptConvo(messages) {
-        this.most_recent_msg_time = Date.now();
+    // A newer call makes an older one in flight return '' (its reply is stale).
+    // An independent call (a talk-only turn beside a running action) neither
+    // cancels the main turn's call nor is cancelled by it.
+    async promptConvo(messages, { independent = false } = {}) {
+        if (!independent) this.most_recent_msg_time = Date.now();
         let current_msg_time = this.most_recent_msg_time;
+        const superseded = () => !independent && current_msg_time !== this.most_recent_msg_time;
 
         for (let i = 0; i < 3; i++) { // try 3 times to avoid hallucinations
             await this.checkCooldown();
-            if (current_msg_time !== this.most_recent_msg_time) {
+            if (superseded()) {
                 return '';
             }
 
-            let prompt = this.profile.conversing;
-            prompt = await this.replaceStrings(prompt, messages, this.convo_examples);
+            let prompt, request;
+            if (settings.cache_friendly_prompt) {
+                ({ prompt, request } = await this.cacheFriendlyConvo(messages));
+            } else {
+                prompt = await this.replaceStrings(this.profile.conversing, messages, this.convo_examples);
+                request = messages;
+            }
             let generation;
 
             try {
-                generation = await this.chat_model.sendRequest(messages, prompt);
+                generation = await this.chat_model.sendRequest(request, prompt);
                 if (typeof generation !== 'string') {
                     console.error('Error: Generated response is not a string', generation);
                     throw new Error('Generated response is not a string');
                 }
                 console.log("Generated response:", generation);
-                await this._saveLog(prompt, messages, generation, 'conversation', this.chat_model);
+                this._reportUsage('conversation');
+                await this._saveLog(prompt, request, generation, 'conversation', this.chat_model);
 
             } catch (error) {
                 console.error('Error during message generation or file writing:', error);
@@ -245,7 +255,7 @@ export class Prompter {
                 continue;
             }
 
-            if (current_msg_time !== this.most_recent_msg_time) {
+            if (superseded()) {
                 console.warn(`${this.agent.name} received new message while generating, discarding old response.`);
                 return '';
             }
@@ -270,6 +280,35 @@ export class Prompter {
         return '';
     }
 
+    // The conversing prompt split for a model with prefix caching (DeepSeek): the
+    // system message keeps only what does not change between calls (who the bot
+    // is, the command docs), the history follows unchanged, and what changes on
+    // every call (goal, memory, stats, inventory) goes last as one message. In
+    // the profile prompt $STATS sits before the 10k-character command docs, so
+    // nothing after it was ever served from cache (probe 2026-10-31: one changed
+    // line near the top, 0 of 5018 tokens hit; history appended behind a fixed
+    // prefix, 6656 of 7622 hit).
+    async cacheFriendlyConvo(messages) {
+        const STATE = ['$SELF_PROMPT', '$MEMORY', '$STATS', '$INVENTORY'];
+        let fixed = this.profile.conversing
+            .replace(/Summarized memory:\s*'\$MEMORY'/, '')
+            .replace('Conversation Begin:', '');
+        for (const p of STATE) fixed = fixed.replaceAll(p, '');
+        const prompt = await this.replaceStrings(fixed, messages, this.convo_examples);
+        const state = await this.replaceStrings(
+            `CURRENT STATE (now, ${new Date().toISOString().slice(11, 19)} UTC; the conversation above is in order, oldest first)\n$SELF_PROMPT` +
+            (this.agent.history.memory ? `Memory of earlier in this session: '$MEMORY'\n` : '') +
+            `$STATS\n$INVENTORY\nRespond to the latest message above.`, messages);
+        return { prompt, request: [...messages, { role: 'system', content: state }] };
+    }
+
+    // Token usage of the last request, when the model reports it (DeepSeek:
+    // prompt_cache_hit_tokens / prompt_cache_miss_tokens), as model.usage telemetry.
+    _reportUsage(tag, model = this.chat_model) {
+        const usage = model?.takeUsage?.();
+        if (usage) this.agent.telemetry?.emit?.('model.usage', { tag, model: model.model_name || null, ...usage });
+    }
+
     async promptCoding(messages) {
         if (this.awaiting_coding) {
             console.warn('Already awaiting coding response, returning no response.');
@@ -289,8 +328,12 @@ export class Prompter {
     async promptMemSaving(to_summarize) {
         await this.checkCooldown();
         let prompt = this.profile.saving_memory;
+        // the profile states the 500-character default; say the configured limit
+        const max = Number(settings.memory_max_chars) || 500;
+        if (max !== 500) prompt = prompt.replaceAll('limited to 500 characters', `limited to ${max} characters`);
         prompt = await this.replaceStrings(prompt, null, null, to_summarize);
         let resp = await this.chat_model.sendRequest([], prompt);
+        this._reportUsage('memSaving');
         await this._saveLog(prompt, to_summarize, resp, 'memSaving', this.chat_model);
         if (resp?.includes('</think>')) {
             const [_, afterThink] = resp.split('</think>')

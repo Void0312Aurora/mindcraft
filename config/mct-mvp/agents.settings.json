@@ -16,5 +16,9 @@
   "allow_vision": false,
   "num_examples": 0,
   "spawn_timeout": 120,
-  "log_all_prompts": true
+  "log_all_prompts": true,
+  "cache_friendly_prompt": true,
+  "context_budget_tokens": 272000,
+  "context_compact_fraction": 0.5,
+  "memory_max_chars": 1500
 }

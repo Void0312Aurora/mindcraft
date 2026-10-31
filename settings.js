@@ -47,6 +47,14 @@ const settings = {
     "relevant_docs_count": 5, // number of relevant code function docs to select for prompting. -1 for all
 
     "max_messages": 15, // max number of messages to keep in context
+    // Context for models with prefix caching (DeepSeek). With cache_friendly_prompt the
+    // system prompt holds only what never changes and the current state goes last; with
+    // context_budget_tokens > 0 the history is kept whole up to that budget (max_messages
+    // no longer applies) and context_compact_fraction of it is folded into memory at once.
+    "cache_friendly_prompt": false,
+    "context_budget_tokens": 0,
+    "context_compact_fraction": 0.5,
+    "memory_max_chars": 500, // longest memory summary kept
     "num_examples": 2, // number of examples to give to the model
     "max_commands": -1, // max number of commands that can be used in consecutive responses. -1 for no limit
     "show_command_syntax": "full", // "full", "shortened", or "none"

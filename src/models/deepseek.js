@@ -15,6 +15,13 @@ export class DeepSeek {
 
         this.openai = new OpenAIApi(config);
         this.reasoningFor = new Map(); // reply text -> reasoning, consumed by takeReasoning
+        this.lastUsage = null; // token usage of the last completed request, consumed by takeUsage
+    }
+
+    takeUsage() {
+        const usage = this.lastUsage;
+        this.lastUsage = null;
+        return usage;
     }
 
     takeReasoning(reply) {
@@ -44,6 +51,13 @@ export class DeepSeek {
                 throw new Error('Context length exceeded'); 
             console.log('Received.')
             res = completion.choices[0].message.content;
+            const u = completion.usage;
+            if (u) this.lastUsage = {
+                prompt_tokens: u.prompt_tokens, completion_tokens: u.completion_tokens,
+                cache_hit_tokens: u.prompt_cache_hit_tokens ?? u.prompt_tokens_details?.cached_tokens ?? null,
+                cache_miss_tokens: u.prompt_cache_miss_tokens ?? null,
+                reasoning_tokens: u.completion_tokens_details?.reasoning_tokens ?? null
+            };
             // Thinking mode returns its reasoning separately. Keep it per request
             // (chat, coding and memory calls overlap on this object) so an empty or
             // odd reply can be explained afterwards.
