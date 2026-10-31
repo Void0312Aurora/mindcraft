@@ -47,6 +47,16 @@ class MindServerProxy {
             convoManager.receiveFromBot(agentName, json);
         });
 
+        // A vote this agent is a voter in was opened, or has resolved. A handler
+        // that throws must not take the agent process down.
+        this.socket.on('vote-created', (vote) => {
+            if (vote.creator === this.name) return;
+            try { this.agent?.onVoteCreated?.(vote); } catch (error) { console.error(`${this.name}: vote-created handling failed:`, error); }
+        });
+        this.socket.on('vote-resolved', (vote) => {
+            try { this.agent?.onVoteResolved?.(vote); } catch (error) { console.error(`${this.name}: vote-resolved handling failed:`, error); }
+        });
+
         this.socket.on('agents-status', (agents) => {
             this.agents = agents;
             convoManager.updateAgents(agents);
@@ -141,3 +151,18 @@ export function sendTelemetry(event) {
     if (!serverProxy.connected || !serverProxy.getSocket()) return;
     serverProxy.getSocket().emit('telemetry-event', event);
 }
+
+// Votes live on the MindServer (src/mindcraft/votes.js). Each call returns the
+// server's answer: { vote } or { votes } on success, { error } otherwise.
+const VOTE_TIMEOUT_MS = 5000;
+function voteRequest(event, payload) {
+    return new Promise(resolve => {
+        if (!serverProxy.connected || !serverProxy.getSocket()) return resolve({ error: 'Not connected to the MindServer.' });
+        const timer = setTimeout(() => resolve({ error: 'The MindServer did not answer.' }), VOTE_TIMEOUT_MS);
+        serverProxy.getSocket().emit(event, payload, res => { clearTimeout(timer); resolve(res || { error: 'Empty answer.' }); });
+    });
+}
+export const createVote = spec => voteRequest('create-vote', spec);
+export const castVote = spec => voteRequest('cast-vote', spec);
+export const listVotes = filter => voteRequest('list-votes', filter);
+export const closeVote = spec => voteRequest('close-vote', spec);

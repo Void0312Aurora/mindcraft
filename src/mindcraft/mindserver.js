@@ -6,18 +6,33 @@ import { fileURLToPath } from 'url';
 import * as mindcraft from './mindcraft.js';
 import { readFileSync } from 'fs';
 import { TelemetryStore } from './telemetry_store.js';
+import { VoteBook } from './votes.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 // Mindserver is:
 // - central hub for communication between all agent processes
-// - api to control from other languages and remote users 
+// - api to control from other languages and remote users
 // - host for webapp
+// - keeper of votes among agents (votes.js): one shared state all agents see
 
 let io;
 let server;
 let telemetryStore;
 const agent_connections = {};
 const agent_listeners = [];
+// A disconnected agent stays a voter this long, enough for a process restart.
+const VOTER_GRACE_MS = 45000;
+// Resolutions from this far back are resent to an agent that logs in again.
+const VOTE_RESEND_MS = 10 * 60000;
+const leaveTimers = new Map();
+// Each resolution reaches every voter's socket; telemetry records it once.
+const votes = new VoteBook({
+    onResolved: vote => {
+        for (const name of vote.voters) agent_connections[name]?.socket?.emit('vote-resolved', vote);
+        telemetryStore?.record({ kind: 'vote.resolved', source: 'mindserver', origin: 'mindserver',
+            payload: { id: vote.id, kind: vote.kind, subject: vote.subject, status: vote.status, outcome: vote.outcome, summary: vote.summary, ballots: vote.ballots } });
+    }
+});
 
 const settings_spec = JSON.parse(readFileSync(path.join(__dirname, 'public/settings_spec.json'), 'utf8'));
 
@@ -193,6 +208,14 @@ export function createMindServer(host_public = false, port = 8080) {
                 agent_connections[agentName].in_game = true;
                 curAgentName = agentName;
                 agentsStatusUpdate();
+                // back within the grace period: still a voter
+                clearTimeout(leaveTimers.get(agentName)); leaveTimers.delete(agentName);
+                // a restarted process lost the vote notices it had queued, and may
+                // have missed a resolution while its socket was down: resend them
+                for (const vote of votes.find({ voter: agentName })) {
+                    if (vote.status === 'open' && !vote.ballots[agentName]) socket.emit('vote-created', vote);
+                    else if (vote.status !== 'open' && Date.now() - vote.resolved_at < VOTE_RESEND_MS) socket.emit('vote-resolved', vote);
+                }
             }
             else {
                 console.warn(`Unregistered agent ${agentName} tried to login`);
@@ -205,6 +228,13 @@ export function createMindServer(host_public = false, port = 8080) {
                 agent_connections[curAgentName].in_game = false;
                 agent_connections[curAgentName].socket = null;
                 agentsStatusUpdate();
+                // an agent that has not come back within the grace period stops
+                // counting as a voter, so it cannot hold a unanimous vote open
+                const name = curAgentName;
+                clearTimeout(leaveTimers.get(name));
+                const timer = setTimeout(() => { leaveTimers.delete(name); if (!agent_connections[name]?.in_game) votes.dropVoter(name); }, VOTER_GRACE_MS);
+                timer.unref?.();
+                leaveTimers.set(name, timer);
             }
             if (agent_listeners.includes(socket)) {
                 removeListener(socket);
@@ -216,21 +246,28 @@ export function createMindServer(host_public = false, port = 8080) {
                 console.warn(`Agent ${agentName} tried to send a message but is not logged in`);
                 return;
             }
+            // The recipient's socket is null while its process restarts; a message
+            // in flight then crashed the whole MindServer and every agent with it.
+            const target = agent_connections[agentName].socket;
+            if (!target) {
+                console.warn(`${curAgentName} -> ${agentName}: recipient is reconnecting, message dropped.`);
+                return;
+            }
             console.log(`${curAgentName} sending message to ${agentName}: ${json.message}`);
-            agent_connections[agentName].socket.emit('chat-message', curAgentName, json);
+            target.emit('chat-message', curAgentName, json);
         });
 
         socket.on('set-agent-settings', (agentName, settings) => {
             const agent = agent_connections[agentName];
             if (agent) {
                 agent.setSettings(settings);
-                agent.socket.emit('restart-agent');
+                agent.socket?.emit('restart-agent');
             }
         });
 
         socket.on('restart-agent', (agentName) => {
             console.log(`Restarting agent: ${agentName}`);
-            agent_connections[agentName].socket.emit('restart-agent');
+            agent_connections[agentName]?.socket?.emit('restart-agent');
         });
 
         socket.on('stop-agent', (agentName) => {
@@ -288,6 +325,34 @@ export function createMindServer(host_public = false, port = 8080) {
         socket.on('telemetry-event', (event) => {
             const recorded = telemetryStore?.record(event);
             if (recorded) io.emit('telemetry-event', recorded);
+        });
+
+        // Votes. Voters default to every agent in game; the creator is one of them.
+        socket.on('create-vote', (spec, callback) => {
+            const voters = spec.voters?.length ? spec.voters
+                : Object.entries(agent_connections).filter(([, c]) => c.in_game).map(([n]) => n);
+            const res = votes.create({ ...spec, creator: curAgentName || spec.creator, voters });
+            if (res.vote) {
+                telemetryStore?.record({ kind: 'vote.created', source: 'mindserver', origin: 'mindserver', agent_id: res.vote.creator,
+                    payload: { id: res.vote.id, kind: res.vote.kind, subject: res.vote.subject, question: res.vote.question, voters: res.vote.voters, rule: res.vote.rule, options: res.vote.options } });
+                // every voter hears about a new vote, like a group message
+                for (const name of res.vote.voters) agent_connections[name]?.socket?.emit('vote-created', res.vote);
+            }
+            callback?.(res);
+        });
+        socket.on('cast-vote', (spec, callback) => {
+            const res = votes.cast({ ...spec, voter: curAgentName || spec.voter });
+            if (res.vote && !res.error)
+                telemetryStore?.record({ kind: 'vote.cast', source: 'mindserver', origin: 'mindserver', agent_id: curAgentName || spec.voter,
+                    payload: { id: spec.id, choice: String(spec.choice || '').toLowerCase(), reason: spec.reason || '' } });
+            callback?.(res);
+        });
+        socket.on('list-votes', (filter, callback) => {
+            callback?.({ votes: votes.find(filter || {}) });
+        });
+        socket.on('close-vote', (spec, callback) => {
+            const present = Object.entries(agent_connections).filter(([, c]) => c.in_game).map(([n]) => n);
+            callback?.(votes.close({ ...spec, by: curAgentName || spec.by, present }));
         });
 
         socket.on('listen-to-agents', () => {
@@ -448,4 +513,5 @@ export const getIO = () => io;
 export const getServer = () => server;
 export const numStateListeners = () => agent_listeners.length;
 export const getTelemetryStore = () => telemetryStore;
+export const getVoteBook = () => votes;
 export const collectAgentStatesForTest = collectAgentStates;

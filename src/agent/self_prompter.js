@@ -1,3 +1,5 @@
+import settings from './settings.js';
+
 const STOPPED = 0
 const ACTIVE = 1
 const PAUSED = 2
@@ -10,14 +12,24 @@ export class SelfPrompter {
         this.prompt = '';
         this.idle_time = 0;
         this.cooldown = 2000;
+        // completion check of the current goal (goal_checks.js), or null. A goal
+        // with a check is only ended by !endGoal once the check passes.
+        this.check = null;
+        // when the current goal was set; an end-goal vote opened before it
+        // belongs to an earlier goal and does not end this one
+        this.started_at = 0;
     }
 
-    start(prompt) {
+    start(prompt, check = null) {
         console.log('Self-prompting started.');
         if (!prompt) {
             if (!this.prompt)
                 return 'No prompt specified. Ignoring request.';
             prompt = this.prompt;
+        }
+        else {
+            this.check = check;
+            this.started_at = Date.now();
         }
         this.state = ACTIVE;
         this.prompt = prompt;
@@ -36,7 +48,7 @@ export class SelfPrompter {
         return this.state === PAUSED;
     }
 
-    async handleLoad(prompt, state) {
+    async handleLoad(prompt, state, check = null, started_at = null) {
         if (state == undefined)
             state = STOPPED;
         this.state = state;
@@ -44,13 +56,30 @@ export class SelfPrompter {
         if (state !== STOPPED && !prompt)
             throw new Error('No prompt loaded when self-prompting is active');
         if (state === ACTIVE) {
-            await this.start(prompt);
+            await this.start(prompt, check);
         }
+        else this.check = check;
+        // the same goal as before the restart: a vote opened since still applies
+        if (started_at) this.started_at = started_at;
     }
 
     setPromptPaused(prompt) {
         this.prompt = prompt;
         this.state = PAUSED;
+    }
+
+    // The loop's message. It names the whole goal the first time and whenever
+    // the goal changes; after that, with the cache-friendly prompt (where the
+    // goal is in the CURRENT STATE message of every call), a short line does.
+    // Async run 13: the full goal, repeated in every self-prompt turn, was 40%
+    // of all history text.
+    nextPromptMessage() {
+        const full = `You are self-prompting with the goal: '${this.prompt}'. Your next response MUST contain a command with this syntax: !commandName. Respond:`;
+        if (!settings.cache_friendly_prompt || this._announced !== this.prompt) {
+            this._announced = this.prompt;
+            return full;
+        }
+        return `You are self-prompting: continue with your goal (shown under CURRENT STATE). Your next response MUST contain a command with this syntax: !commandName. Respond:`;
     }
 
     async startLoop() {
@@ -63,8 +92,8 @@ export class SelfPrompter {
         let no_command_count = 0;
         const MAX_NO_COMMAND = 3;
         while (!this.interrupt) {
-            const msg = `You are self-prompting with the goal: '${this.prompt}'. Your next response MUST contain a command with this syntax: !commandName. Respond:`;
-            
+            const msg = this.nextPromptMessage();
+
             let used_command = await this.agent.handleMessage('system', msg, -1);
             if (!used_command) {
                 no_command_count++;

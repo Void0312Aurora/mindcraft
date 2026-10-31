@@ -298,22 +298,102 @@ export class AgentTelemetry {
         });
     }
 
-    messageSent(recipient, message) {
-        const messageId = `${this.idPrefix}-message-${++this.messageSequence}`;
-        this.emit('message.sent', { message_id: messageId, recipient, ...textPayload(message) }, {
-            source: 'conversation', origin: 'controller', id: `${messageId}:sent`
+    messageSent(recipient, message, meta = {}) {
+        // The conversation layer's own id travels with the message, so the
+        // recipient's delivered/processed events and its reply can refer to it.
+        const messageId = meta.message_id || `${this.idPrefix}-message-${++this.messageSequence}`;
+        const decision = this.agent._currentDecisionId;
+        const parent = decision ? [`${decision}:completed`] : [];
+        this.emit('message.sent', {
+            message_id: messageId, recipient,
+            channel: meta.channel || 'direct', recipients: meta.recipients || [recipient], reply_to: meta.reply_to || null,
+            mentions: meta.mentions || [],
+            ...textPayload(message)
+        }, {
+            source: 'conversation', origin: 'controller', id: `${messageId}:sent`,
+            parent_ids: parent
         });
         return messageId;
     }
 
+    // A goal's completion check ran: from !checkGoal, or from !endGoal, which
+    // ends the goal only when it passed. status: PASSED, NOT DONE or UNKNOWN.
+    goalCheck(spec, passed, text, via, status = null) {
+        this.emit('goal.check', { check: spec, passed, status, via, ...textPayload(text) }, {
+            source: 'mindcraft', origin: 'controller',
+            parent_ids: this.agent._currentDecisionId ? [`${this.agent._currentDecisionId}:completed`] : []
+        });
+    }
+
+    // Text a reply produced toward other agents without a speaking command. It
+    // stays in the agent's history and is not sent: only !groupMessage,
+    // !startConversation and !endConversation reach other agents.
+    monologue(decisionId, text, wouldHaveGoneTo) {
+        this.emit('decision.monologue', {
+            decision_id: decisionId || null, to: wouldHaveGoneTo || null, ...textPayload(text)
+        }, {
+            source: 'mindcraft', origin: 'model_report',
+            parent_ids: decisionId ? [`${decisionId}:completed`] : []
+        });
+    }
+
+    // A talk-only turn picked a body action while another action was running;
+    // it was not run, so the running action was not replaced.
+    talkTurnHeld(decisionId, command, actionLabel) {
+        this.emit('decision.command_held', { decision_id: decisionId, command, running_action: actionLabel || null }, {
+            source: 'mindcraft', origin: 'controller',
+            parent_ids: decisionId ? [`${decisionId}:completed`] : []
+        });
+    }
+
+    // A turn has waited for the turn lock past the warning threshold; repeats
+    // while it keeps waiting, so a stuck holder shows up in the event stream.
+    turnWaiting(source, waitedSeconds, holder, actionLabel) {
+        this.emit('turn.waiting', {
+            source, waited_s: waitedSeconds,
+            holder_source: holder?.source || null,
+            holder_for_s: holder ? Math.round((Date.now() - holder.since) / 1000) : null,
+            action: actionLabel || null
+        }, { source: 'mindcraft', origin: 'controller' });
+    }
+
+    // A group message is delivered to several agents. The recipient in the id
+    // keeps the deliveries apart (async run 01 had 196 duplicate ids), so a
+    // decision's parent points at this agent's copy.
+    deliveredEventId(messageId) {
+        return `${messageId}:delivered:${this.agent.name}`;
+    }
+
     messageDelivered(sender, received) {
+        const messageId = received?.id || received?.telemetry_id || null;
         this.emit('message.delivered', {
-            message_id: received?.telemetry_id || null,
+            message_id: messageId,
             sender,
+            channel: received?.channel || 'direct',
+            reply_to: received?.reply_to || null,
             ...textPayload(received?.message)
         }, {
             source: 'conversation', origin: 'controller',
-            parent_ids: received?.telemetry_id ? [`${received.telemetry_id}:sent`] : []
+            id: messageId ? this.deliveredEventId(messageId) : undefined,
+            parent_ids: messageId ? [`${messageId}:sent`] : []
+        });
+    }
+
+    messageProcessed(pack, merged) {
+        const ids = pack?.ids || [];
+        this.emit('message.processed', {
+            message_ids: ids, sender: pack?.sender || null, senders: pack?.senders || [], channel: pack?.channel || 'direct', merged
+        }, {
+            source: 'conversation', origin: 'controller',
+            parent_ids: ids.map(id => this.deliveredEventId(id))
+        });
+    }
+
+    messageDropped(queue, reason) {
+        const ids = (queue || []).map(m => m.id).filter(Boolean);
+        this.emit('message.dropped', { message_ids: ids, reason, count: (queue || []).length }, {
+            source: 'conversation', origin: 'controller',
+            parent_ids: ids.map(id => this.deliveredEventId(id))
         });
     }
 }

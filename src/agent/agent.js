@@ -18,6 +18,21 @@ import { Task } from './tasks/tasks.js';
 import { speak } from './speak.js';
 import { log, validateNameFormat, handleDisconnection } from './connection_handler.js';
 import { AgentTelemetry } from '../observability/agent_telemetry.js';
+import { parseCheck } from './tasks/goal_checks.js';
+import { END_GOAL_KIND, onEndGoalResolved } from './tasks/goal_vote.js';
+import { describeVote } from '../mindcraft/votes.js';
+
+// A turn that waits this long for the lock is reported (console + telemetry).
+const TURN_WAIT_WARN_MS = 30000;
+// How often a queued reply checks whether the turn holder has started an action.
+const TURN_DIVERT_POLL_MS = 250;
+// Model calls a talk-only turn may make: the reply, plus up to two queries.
+const TALK_TURN_STEPS = 3;
+// Commands a talk-only turn may run while an action keeps going: queries and
+// conversation. Everything else moves the body or replaces the current action.
+const TALK_TURN_COMMANDS = new Set(['!stop', '!startConversation', '!groupMessage', '!endConversation',
+    '!rememberHere', '!lookAtPlayer', '!lookAtPosition', '!createVote', '!vote', '!closeVote', '!proposeEndGoal']);
+const isTalkTurnCommand = name => !isAction(name) || TALK_TURN_COMMANDS.has(name);
 
 export class Agent {
     async start(load_mem=false, init_message=null, count_id=0) {
@@ -112,6 +127,8 @@ export class Agent {
         this.bot.once('spawn', async () => {
             try {
                 clearTimeout(spawnTimeout);
+                // givePlayer tells the receiver where it dropped the items
+                this.bot.notifyGive = (to, text) => convoManager.sendNotice(to, text);
                 addBrowserViewer(this.bot, count_id);
                 console.log('Initializing vision intepreter...');
                 this.vision_interpreter = new VisionInterpreter(this, settings.allow_vision);
@@ -201,14 +218,16 @@ export class Agent {
             if (init_message) {
                 this.history.add('system', init_message);
             }
-            await this.self_prompter.handleLoad(save_data.self_prompt, save_data.self_prompting_state);
+            await this.self_prompter.handleLoad(save_data.self_prompt, save_data.self_prompting_state, parseCheck(save_data.self_prompt_check), save_data.self_prompt_started_at);
         }
         if (save_data?.last_sender) {
             this.last_sender = save_data.last_sender;
             if (convoManager.otherAgentInGame(this.last_sender)) {
                 const msg_package = {
                     message: `You have restarted and this message is auto-generated. Continue the conversation with me.`,
-                    start: true
+                    start: true,
+                    // an id keeps this turn traceable like any delivered message
+                    id: `${this.name}-restart-${Date.now().toString(36)}`
                 };
                 convoManager.receiveFromBot(this.last_sender, msg_package);
             }
@@ -247,6 +266,21 @@ export class Agent {
         this.bot.interrupt_code = false;
     }
 
+    // Vote notices from the MindServer reach the model through the system inbox,
+    // like other notices, so they wait while a body action runs. Every voter is
+    // told how a vote ended; the login resend may repeat one, so each is handled once.
+    onVoteCreated(vote) {
+        convoManager.enqueueSystem(`${vote.creator} opened ${describeVote(vote, this.name)}\nVote once with !vote("${vote.id}", "<choice>", "<reason>"); use "abstain" if you cannot judge from where you are.`);
+    }
+
+    onVoteResolved(vote) {
+        this._votesSeen ??= new Set();
+        if (this._votesSeen.has(vote.id)) return;
+        this._votesSeen.add(vote.id);
+        const note = vote.kind === END_GOAL_KIND ? onEndGoalResolved(this, vote) : null;
+        convoManager.enqueueSystem(note || `Vote resolved: ${describeVote(vote, this.name)}`);
+    }
+
     shutUp() {
         this.shut_up = true;
         if (this.self_prompter.isActive()) {
@@ -255,7 +289,125 @@ export class Agent {
         convoManager.endAllConversations();
     }
 
-    async handleMessage(source, message, max_responses=null) {
+    async handleMessage(source, message, max_responses=null, context={}) {
+        // One reply at a time: the self-prompt loop, conversations and system
+        // events used to call the model concurrently and interleave history.
+        // Two kinds of input skip the queue, as they did before the lock:
+        // a player's forced command (so "!stop" always gets through), and any
+        // turn while the holder is only waiting on a talk-over action (stay,
+        // followPlayer, modes) that is meant to run while the agent talks.
+        if (this._isForcedUserCommand(source, message) || this._turnHeldByTalkOver())
+            return this._runTurn(source, message, max_responses, context);
+        // Another agent's message during a body action gets a talk-only turn
+        // right away: the agent answers, or queries its state, while the action
+        // keeps running (async run 03: MCT_A was in an action 74% of the time,
+        // and 42 messages waited a median 24 s for it to end).
+        const fromAgent = !!context.fromAgent;
+        if (fromAgent && this._inBodyAction())
+            return this._runTalkTurn(source, message, context);
+        context = { ...context, talkOnly: false };
+        const previous = this._turn || Promise.resolve();
+        let release;
+        this._turn = new Promise(resolve => { release = resolve; });
+        this._turnsWaiting = (this._turnsWaiting || 0) + 1;
+        const waitStarted = Date.now();
+        const watchdog = setInterval(() => {
+            const waited = Math.round((Date.now() - waitStarted) / 1000);
+            console.warn(`${this.name}: turn for ${source} has waited ${waited}s; held by "${this._turnHolder?.source}" (action "${this.actions.currentActionLabel}")`);
+            this.telemetry?.turnWaiting(source, waited, this._turnHolder, this.actions.currentActionLabel);
+        }, TURN_WAIT_WARN_MS);
+        watchdog.unref?.();
+        // An agent's message queued while the holder was still deciding must not
+        // wait out the action the holder then starts (async run 04: MCT_A's reply
+        // queued 2.7 s before collectBlocks began waited 37 s, and held up the
+        // inbox behind it). It switches to a talk-only turn, or to a normal one
+        // beside a talk-over action, and gives up its place in the queue.
+        const outcome = await this._waitForTurn(previous, fromAgent);
+        clearInterval(watchdog);
+        this._turnsWaiting--;
+        if (outcome !== 'lock') {
+            previous.then(release); // the queue behind keeps its order
+            return outcome === 'talk'
+                ? this._runTalkTurn(source, message, context)
+                : this._runTurn(source, message, max_responses, context);
+        }
+        this._turnHolder = { source, since: Date.now() };
+        try {
+            return await this._runTurn(source, message, max_responses, context);
+        } finally {
+            this._turnHolder = null;
+            // Queued input gets the turn before the next self-prompt step: start
+            // the drain now, so its reply is queued on the lock before this turn
+            // releases. A drain retrying on its 1 s timer would come too late.
+            if (convoManager.hasPendingInput()) convoManager.drainNow();
+            release();
+        }
+    }
+
+    async _runTurn(source, message, max_responses, context) {
+        context.onTurn?.();
+        return await this._handleMessage(source, message, max_responses, context);
+    }
+
+    _isForcedUserCommand(source, message) {
+        const from_agent = source === 'system' || source === this.name || source === '#group' || convoManager.isOtherAgent(source);
+        return !from_agent && !!message && containsCommand(message) !== null;
+    }
+
+    // The turn holder is blocked on an action the agent may talk over.
+    _turnHeldByTalkOver() {
+        return !!this._turnHolder && this.actions.executing && convoManager.isTalkOverAction(this.actions.currentActionLabel);
+    }
+
+    // An action that moves the body or must not be replaced is running.
+    _inBodyAction() {
+        return this.actions.executing && !convoManager.isTalkOverAction(this.actions.currentActionLabel);
+    }
+
+    // Wait for the turn lock. A divertable turn (another agent's message) stops
+    // waiting as soon as the holder is blocked on an action: 'talk' for a body
+    // action, 'talkover' for one the agent may talk over. Otherwise 'lock'.
+    async _waitForTurn(previous, divertable) {
+        if (!divertable) { await previous; return 'lock'; }
+        let free = false;
+        previous.then(() => { free = true; });
+        while (!free) {
+            if (this._turnHolder && this.actions.executing)
+                return convoManager.isTalkOverAction(this.actions.currentActionLabel) ? 'talkover' : 'talk';
+            await Promise.race([previous, new Promise(r => setTimeout(r, TURN_DIVERT_POLL_MS))]);
+        }
+        return 'lock';
+    }
+
+    // A talk-only turn while an action runs: one model call, then at most two
+    // queries. It may speak, look things up, or use !stop to drop the action; a
+    // body action it picks is not run, the model is told why, and asked again.
+    // Talk-only turns run one at a time beside the turn lock, chained the same
+    // way, so their model calls and history stay in order.
+    async _runTalkTurn(source, message, context) {
+        const previous = this._talkTurn || Promise.resolve();
+        let release;
+        this._talkTurn = new Promise(resolve => { release = resolve; });
+        await previous;
+        try {
+            context.onTurn?.();
+            return await this._handleMessage(source, message, TALK_TURN_STEPS, { ...context, talkOnly: true });
+        } finally {
+            release();
+            if (convoManager.hasPendingInput()) convoManager.drainNow();
+        }
+    }
+
+    // At a step boundary with other input waiting, end this turn's chain so that
+    // input gets the turn. Every chain yields, not only self-prompting: in async
+    // run 02 a group reply that began before MCT_C's goal ran 9 steps (32 s)
+    // while two more inputs waited. A self-prompt chain resumes from its loop; a
+    // reply chain hands over after the command it just ran.
+    _shouldYieldTurn() {
+        return this._turnsWaiting > 0 || convoManager.hasPendingInput();
+    }
+
+    async _handleMessage(source, message, max_responses=null, context={}) {
         await this.checkTaskDone();
         if (!source || !message) {
             console.warn('Received empty message from', source);
@@ -271,7 +423,7 @@ export class Agent {
         }
 
         const self_prompt = source === 'system' || source === this.name;
-        const from_other_bot = convoManager.isOtherAgent(source);
+        const from_other_bot = convoManager.isOtherAgent(source) || source === '#group';
 
         if (!self_prompt && !from_other_bot) { // from user, check for forced commands
             const user_command_name = containsCommand(message);
@@ -301,6 +453,9 @@ export class Agent {
         console.log('received message from', source, ':', message);
 
         const checkInterrupt = () => this.self_prompter.shouldInterrupt(self_prompt) || this.shut_up || convoManager.responseScheduledFor(source);
+        // A chain can run for minutes. Between steps it hands the turn to waiting
+        // input; a self-prompt chain is resumed by its loop afterwards.
+        const yieldTurn = () => this._shouldYieldTurn();
         
         let behavior_log = this.bot.modes.flushBehaviorLog().trim();
         if (behavior_log.length > 0) {
@@ -316,19 +471,37 @@ export class Agent {
         await this.history.add(source, message);
         this.history.save();
 
+        const talk_only = !!context.talkOnly;
+        const runningAction = () => this.actions.currentActionLabel.replace(/^action:/, '') || 'your current work';
+        if (talk_only && this.actions.executing) {
+            const where = this._speaksAloud(source)
+                ? `Plain text goes to ${source} only.`
+                : `Plain text is not sent to anyone; use !groupMessage to tell the team.`;
+            await this.history.add('system', `You are still doing ${runningAction()}; it keeps running. If this needs no answer, respond with just a tab. ${where} You may use a query such as !inventory, but do not start another action now. To drop ${runningAction()} for something else, use !stop.`);
+        }
+
         if (!self_prompt && this.self_prompter.isActive()) // message is from user during self-prompting
             max_responses = 1; // force only respond to this message, then let self-prompting take over
+        if (talk_only) max_responses = TALK_TURN_STEPS;
         let trigger = message; // what the next model call is reacting to
         for (let i=0; i<max_responses; i++) {
             if (checkInterrupt()) break;
+            // only after a command ran: a yielded chain that never used one would
+            // count toward the self-prompter's three-strikes stop
+            if (i > 0 && used_command && !talk_only && yieldTurn()) break;
             let history = this.history.getHistory();
             const actionEnd = i > 0 ? this.telemetry?.takeLastActionEnd() : null;
+            // the first decision answering another agent is caused by the message(s) delivered
+            const causes = i > 0 ? (actionEnd ? [actionEnd] : [])
+                : this.telemetry ? (context.trigger_ids || []).map(id => this.telemetry.deliveredEventId(id)) : [];
             const decisionId = this.telemetry?.decisionRequested(i > 0 ? 'system' : source, trigger, {
                 self_prompt,
                 from_other_bot,
-                follow_up: i > 0
-            }, actionEnd ? [actionEnd] : []);
-            let res = await this.prompter.promptConvo(history);
+                follow_up: i > 0,
+                ...(talk_only ? { talk_only: true } : {})
+            }, causes);
+            // a talk-only call runs beside the main turn's and must not cancel it
+            let res = await this.prompter.promptConvo(history, { independent: talk_only });
 
             console.log(`${this.name} full response to ${source}: ""${res}""`);
 
@@ -356,15 +529,44 @@ export class Agent {
                     continue;
                 }
 
+                // A talk-only turn must not replace the running action:
+                // ActionManager would stop it to start this one. Words before the
+                // command still go out; the model hears why the command was held.
+                // This holds even if the action has just ended, since the main
+                // turn may already be running its next step.
+                if (talk_only && !isTalkTurnCommand(command_name)) {
+                    const pre = res.substring(0, res.indexOf(command_name)).trim();
+                    if (pre.length > 0 && this._speaksAloud(source)) this.routeResponse(source, pre);
+                    const note = this.actions.executing
+                        ? `${command_name} was not run: you are still doing ${runningAction()}. To tell the others something, use !groupMessage or !startConversation; to switch, use !stop first.`
+                        : `${command_name} was not run now; your next step comes after this reply.`;
+                    this.history.add('system', note);
+                    this.telemetry?.talkTurnHeld(decisionId, command_name, this.actions.currentActionLabel);
+                    this._currentDecisionId = null;
+                    trigger = note;
+                    if (!this.actions.executing) break;
+                    continue;
+                }
+
                 if (checkInterrupt()) break;
                 this.self_prompter.handleUserPromptedCmd(self_prompt, isAction(command_name));
 
-                if (settings.show_command_syntax === "full") {
+                // Toward other agents there is no command echo (async run 01: 186
+                // of 252 messages were bare commands such as "!inventory"). The
+                // words before the command are speech only where _speaksAloud
+                // says so; otherwise they are monologue.
+                const pre_message = res.substring(0, res.indexOf(command_name)).trim();
+                if (this._repliesToAgents(source)) {
+                    if (pre_message.length > 0) {
+                        if (this._speaksAloud(source)) this.routeResponse(source, pre_message);
+                        else this.telemetry?.monologue(decisionId, pre_message, this._replyTarget(source));
+                    }
+                }
+                else if (settings.show_command_syntax === "full") {
                     this.routeResponse(source, res);
                 }
                 else if (settings.show_command_syntax === "shortened") {
                     // show only "used !commandname"
-                    let pre_message = res.substring(0, res.indexOf(command_name)).trim();
                     let chat_message = `*used ${command_name.substring(1)}*`;
                     if (pre_message.length > 0)
                         chat_message = `${pre_message}  ${chat_message}`;
@@ -372,7 +574,6 @@ export class Agent {
                 }
                 else {
                     // no command at all
-                    let pre_message = res.substring(0, res.indexOf(command_name)).trim();
                     if (pre_message.trim().length > 0)
                         this.routeResponse(source, pre_message);
                 }
@@ -394,7 +595,11 @@ export class Agent {
             }
             else { // conversation response
                 this.history.add(this.name, res);
-                this.routeResponse(source, res);
+                // to a player this is speech; to other agents it is monologue
+                if (this._speaksAloud(source))
+                    this.routeResponse(source, res);
+                else
+                    this.telemetry?.monologue(decisionId, res, this._replyTarget(source));
                 this._currentDecisionId = null;
                 break;
             }
@@ -405,16 +610,45 @@ export class Agent {
         return used_command;
     }
 
+    // routeResponse sends a system or self-prompt reply to the last sender, but
+    // only while that conversation is open; an ended one falls back to open chat
+    _replyTarget(to_player) {
+        const self_prompt = to_player === 'system' || to_player === this.name;
+        if (!self_prompt || !this.last_sender) return to_player;
+        const open = this.last_sender === '#group' || convoManager.inConversation(this.last_sender);
+        return open ? this.last_sender : to_player;
+    }
+
+    _repliesToAgents(to_player) {
+        const target = this._replyTarget(to_player);
+        return target === '#group' || convoManager.isOtherAgent(target);
+    }
+
+    // Speech and monologue. Text the model writes is speech when it answers a
+    // player (who has no commands) or answers another agent's direct message in
+    // an open conversation (the upstream protocol: !startConversation opens it
+    // and replies in text go to that partner). Anywhere else toward agents it is
+    // monologue and stays in the model's own history: a reply to a group
+    // message, or text from a goal step or system notice that would have gone to
+    // the last sender. Speaking to the group takes !groupMessage. In async run
+    // 05, 97 of 146 agent messages were group-routed text of this kind, and they
+    // woke the others for 157 of 369 model calls.
+    _speaksAloud(source) {
+        if (source === '#group') return false;
+        if (convoManager.isOtherAgent(source)) return convoManager.inConversation(source);
+        return !this._repliesToAgents(source);
+    }
+
     async routeResponse(to_player, message) {
         if (this.shut_up) return;
-        let self_prompt = to_player === 'system' || to_player === this.name;
-        if (self_prompt && this.last_sender) {
-            // this is for when the agent is prompted by system while still in conversation
-            // so it can respond to events like death but be routed back to the last sender
-            to_player = this.last_sender;
-        }
+        // '\t' is the documented "nothing to say": stay silent rather than send it
+        if (message.trim() === '') return;
+        to_player = this._replyTarget(to_player);
 
-        if (convoManager.isOtherAgent(to_player) && convoManager.inConversation(to_player)) {
+        if (to_player === '#group') {
+            convoManager.sendToGroup(message);
+        }
+        else if (convoManager.isOtherAgent(to_player) && convoManager.inConversation(to_player)) {
             // if we're in an ongoing conversation with the other bot, send the response to it
             convoManager.sendToBot(to_player, message);
         }
@@ -437,6 +671,10 @@ export class Agent {
         message = (await handleTranslation(to_translate)).trim() + " " + remaining;
         // newlines are interpreted as separate chats, which triggers spam filters. replace them with spaces
         message = message.replaceAll('\n', ' ');
+        // Minecraft kicks a player for control characters in chat ("Illegal
+        // characters in chat"); a model reply starting with the '\t' no-op did that.
+        message = message.replace(/[\u0000-\u001f\u007f§]/g, ' ').replace(/ {2,}/g, ' ').trim();
+        if (!message) return;
 
         if (settings.only_chat_with.length > 0) {
             for (let username of settings.only_chat_with) {
@@ -553,10 +791,16 @@ export class Agent {
     
 
     cleanKill(msg='Killing agent process...', code=1) {
+        if (this._killing) return; // already exiting (two timers can fire in the wait below)
+        this._killing = true;
         this.history.add('system', msg);
+        // the reason was only in the bot's history file; async run 13 lost three
+        // kills from the record. The socket write is queued before exit and
+        // flushed by the short wait.
+        this.telemetry?.emit('agent.killed', { reason: msg, code });
         this.bot.chat(code > 1 ? 'Restarting.': 'Exiting.');
         this.history.save();
-        process.exit(code);
+        setTimeout(() => process.exit(code), 300);
     }
     async checkTaskDone() {
         if (this.task.data) {

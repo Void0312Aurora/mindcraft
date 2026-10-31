@@ -29,8 +29,13 @@ export function blacklistCommands(commands) {
 const commandRegex = /!(\w+)(?:\(((?:-?\d+(?:\.\d+)?|true|false|"[^"]*")(?:\s*,\s*(?:-?\d+(?:\.\d+)?|true|false|"[^"]*"))*)\))?/
 const argRegex = /-?\d+(?:\.\d+)?|true|false|"[^"]*"/g;
 
+// Curly double quotes count as string quotes: the model sometimes writes them
+// (async run 13: !vote(“vote-1”, “no”, “...”) parsed as 0 args). Only the
+// double ones: a curly apostrophe inside a string, as in "I’ll craft", stays.
+const straightenQuotes = message => String(message).replace(/[“”„‟]/g, '"');
+
 export function containsCommand(message) {
-    const commandMatch = message.match(commandRegex);
+    const commandMatch = straightenQuotes(message).match(commandRegex);
     if (commandMatch)
         return "!" + commandMatch[1];
     return null;
@@ -95,7 +100,7 @@ function checkInInterval(number, lowerBound, upperBound, endpointType) {
  * @returns {string | Object}
  */
 export function parseCommandMessage(message) {
-    const commandMatch = message.match(commandRegex);
+    const commandMatch = straightenQuotes(message).match(commandRegex);
     if (!commandMatch) return `Command is incorrectly formatted`;
 
     const commandName = "!"+commandMatch[1];
@@ -109,9 +114,9 @@ export function parseCommandMessage(message) {
 
     const params = commandParams(command);
     const paramNames = commandParamNames(command);
-    
+
     if (args.length !== params.length)
-        return `Command ${command.name} was given ${args.length} args, but requires ${params.length} args.`;
+        return argCountError(command, args.length);
 
     
     for (let i = 0; i < args.length; i++) {
@@ -174,7 +179,8 @@ export function parseCommandMessage(message) {
 }
 
 export function truncCommandMessage(message) {
-    const commandMatch = message.match(commandRegex);
+    // straightening keeps every index, so the cut lands in the original text
+    const commandMatch = straightenQuotes(message).match(commandRegex);
     if (commandMatch) {
         return message.substring(0, commandMatch.index + commandMatch[0].length);
     }
@@ -209,6 +215,19 @@ function numParams(command) {
     return commandParams(command).length;
 }
 
+// The wrong-count error, with how the call is written. Async run 13: three
+// "!groupMessage Have 13 spare oak logs..." with no parentheses or quotes, each
+// told only "was given 0 args, but requires 1 args".
+function argCountError(command, given) {
+    const quoted = { int: false, float: false, boolean: false };
+    const example = commandParamNames(command).map((name, i) => {
+        const type = commandParams(command)[i].type;
+        return quoted[type] === false ? name : `"${name}"`;
+    });
+    const usage = example.length ? `${command.name}(${example.join(', ')})` : command.name;
+    return `Command ${command.name} was given ${given} args, but requires ${numParams(command)} args. Use: ${usage}, with every string in straight double quotes "like this".`;
+}
+
 export async function executeCommand(agent, message) {
     let parsed = parseCommandMessage(message);
     if (typeof parsed === 'string')
@@ -221,7 +240,7 @@ export async function executeCommand(agent, message) {
             numArgs = parsed.args.length;
         }
         if (numArgs !== numParams(command))
-            return `Command ${command.name} was given ${numArgs} args, but requires ${numParams(command)} args.`;
+            return argCountError(command, numArgs);
         else {
             const result = await command.perform(agent, ...parsed.args);
             return result;

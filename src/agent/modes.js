@@ -124,8 +124,15 @@ const modes_list = [
                 this.stuck_time = 0;
                 execute(this, agent, async () => {
                     const crashTimeout = setTimeout(() => { agent.cleanKill("Got stuck and couldn't get unstuck") }, 10000);
-                    await skills.moveAway(bot, 5);
-                    clearTimeout(crashTimeout);
+                    // a new command interrupting moveAway makes it throw (PathStopped,
+                    // GoalChanged); the timer must still be cleared, or the process is
+                    // killed 10 s later although the bot is free (async run 13: MCT_A
+                    // twice, run 09: MCT_C)
+                    try {
+                        await skills.moveAway(bot, 5);
+                    } finally {
+                        clearTimeout(crashTimeout);
+                    }
                     say(agent, 'I\'m free.');
                 });
             }
@@ -188,7 +195,8 @@ const modes_list = [
     {
         name: 'item_collecting',
         description: 'Collect nearby items when idle.',
-        interrupts: ['action:followPlayer'],
+        // also while waiting: an item dropped for a waiting agent is often what it waits for
+        interrupts: ['action:followPlayer', 'action:wait'],
         on: true,
         active: false,
 
@@ -322,7 +330,9 @@ async function execute(mode, agent, func, timeout=-1) {
 
     if (should_reprompt) {
         // auto prompt to respond to the interruption
-        let role = convoManager.inConversation() ? agent.last_sender : 'system';
+        // the group channel stays active, so inConversation() alone no longer
+        // means there is someone to answer; a null role dropped this message
+        let role = convoManager.inConversation() && agent.last_sender ? agent.last_sender : 'system';
         let logs = agent.bot.modes.flushBehaviorLog();
         agent.handleMessage(role, `(AUTO MESSAGE)Your previous action '${interrupted_action}' was interrupted by ${mode.name}.
         Your behavior log: ${logs}\nRespond accordingly.`);

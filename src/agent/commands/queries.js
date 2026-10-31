@@ -3,6 +3,9 @@ import * as mc from '../../utils/mcdata.js';
 import { getCommandDocs } from './index.js';
 import convoManager from '../conversation.js';
 import { checkLevelBlueprint, checkBlueprint } from '../tasks/construction_tasks.js';
+import { runCheck } from '../tasks/goal_checks.js';
+import { listVotes } from '../mindserver_proxy.js';
+import { describeVote } from '../../mindcraft/votes.js';
 import { load } from 'cheerio';
 
 const pad = (str) => {
@@ -61,6 +64,38 @@ export const queryList = [
 
             res += '\n' + agent.bot.modes.getMiniDocs() + '\n';
             return pad(res);
+        }
+    },
+    {
+        name: '!timeline',
+        description: 'Show the current time, and the messages you sent and received in the last few minutes with how long ago each was, including messages not read yet. Check it before speaking to the team, so you do not repeat a question they have just answered.',
+        perform: function (agent) {
+            const now = new Date();
+            return pad(`TIMELINE (now ${now.toISOString().slice(11, 19)} UTC)\n${convoManager.timeline()}`);
+        }
+    },
+    {
+        name: '!checkGoal',
+        description: 'Check the current goal against the world: PASSED, NOT DONE (with what is missing and where), or UNKNOWN when you cannot tell from where you are (too far to see or open the blocks). Use it before telling the team the goal is done.',
+        perform: async function (agent) {
+            const check = agent.self_prompter.check;
+            if (!check) return 'The current goal has no completion check.';
+            const result = await runCheck(agent.bot, check);
+            agent.telemetry?.goalCheck(check.spec, result.passed, result.text, 'checkGoal', result.status);
+            return pad(result.text);
+        }
+    },
+    {
+        name: '!listVotes',
+        description: 'List votes you are a voter in: open ones first, then the most recent closed ones, with every ballot so far.',
+        perform: async function (agent) {
+            const res = await listVotes({ voter: agent.name });
+            if (res.error) return res.error;
+            const all = res.votes || [];
+            const open = all.filter(v => v.status === 'open');
+            const done = all.filter(v => v.status !== 'open').slice(0, 3);
+            if (open.length + done.length === 0) return 'No votes.';
+            return pad([...open, ...done].map(v => describeVote(v, agent.name)).join('\n'));
         }
     },
     {

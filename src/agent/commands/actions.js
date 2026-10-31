@@ -1,6 +1,9 @@
 import * as skills from '../library/skills.js';
 import settings from '../settings.js';
 import convoManager from '../conversation.js';
+import { parseCheck, checkNames, checkInPrompt } from '../tasks/goal_checks.js';
+import { proposeEndGoal, endGoalByVote, voteWithCheck, closeOwnVote } from '../tasks/goal_vote.js';
+import { createVote } from '../mindserver_proxy.js';
 
 
 function runAsAction (actionFn, resume = false, timeout = -1) {
@@ -182,7 +185,7 @@ export const actionsList = [
     },
     {
         name: '!givePlayer',
-        description: 'Give the specified item to the given player.',
+        description: 'Drop the specified item near the given player for them to pick up. This is a ground drop, not a direct inventory transfer; another nearby player may pick it up first.',
         params: { 
             'player_name': { type: 'string', description: 'The name of the player to give the item to.' }, 
             'item_name': { type: 'ItemName', description: 'The name of the item to give.' },
@@ -361,26 +364,119 @@ export const actionsList = [
         }
     },
     {
+        name: '!wait',
+        description: 'Wait without doing anything, for up to the given number of seconds, when there is nothing useful to do until someone else acts (for example, waiting for a tool or materials from a teammate). The wait ends at once when a teammate writes to you: a direct message, or a group message that names you with @ (e.g. "@MCT_B"). Group messages that do not name you still arrive but do not end it. Use this instead of asking again.',
+        params: {
+            'seconds': { type: 'int', description: 'The longest time to wait, in seconds (5 to 300).', domain: [5, 300, '[]'] },
+            'reason': { type: 'string', description: 'What you are waiting for, e.g. "pickaxe from MCT_C".' }
+        },
+        // Async run 14: MCT_B had no pickaxe for 166 s and, made to answer every
+        // self-prompt step with a command, asked the team for it 33 times. Its
+        // reasoning said it should wait but "must respond with a command".
+        perform: runAsAction(async (agent, seconds, reason) => {
+            const started = Date.now();
+            agent.telemetry?.emit('agent.wait', { phase: 'start', seconds, reason });
+            // standing still is the point: unstuck would take it for being stuck
+            agent.bot.modes?.pause('unstuck');
+            const by = await new Promise(resolve => {
+                const timer = setTimeout(() => done(null), seconds * 1000);
+                const poll = setInterval(() => { if (agent.bot.interrupt_code) done('stop'); }, 250);
+                function done(who) {
+                    clearTimeout(timer); clearInterval(poll);
+                    convoManager.offAgentMessage(onMessage);
+                    resolve(who);
+                }
+                // only input meant for this agent ends the wait (run 15: 4 of 12
+                // waits were ended by group lines between two other agents)
+                const onMessage = (sender, forMe) => { if (forMe) done(sender); };
+                convoManager.onAgentMessage(onMessage);
+            });
+            const waited = Math.round((Date.now() - started) / 1000);
+            agent.telemetry?.emit('agent.wait', { phase: 'end', seconds, reason, waited_s: waited, ended_by: by || 'timeout' });
+            // an action's result is what it logged (ActionManager reads bot.output)
+            if (by === 'stop') skills.log(agent.bot, `Wait stopped after ${waited} s.`);
+            else if (by) skills.log(agent.bot, `Waited ${waited} s for ${reason}; ended because ${by} sent a message.`);
+            else skills.log(agent.bot, `Waited ${waited} s for ${reason}; no one has written since. Check whether it has arrived, then wait again or do something else.`);
+        })
+    },
+    {
         name: '!goal',
-        description: 'Set a goal prompt to endlessly work towards with continuous self-prompting.',
+        description: 'Set a goal prompt to endlessly work towards with continuous self-prompting. A goal that ends with "[check: name@x,y,z]" gets that completion check (see !goalCheck).',
         params: {
             'selfPrompt': { type: 'string', description: 'The goal prompt.' },
         },
         perform: async function (agent, prompt) {
-            if (convoManager.inConversation()) {
-                agent.self_prompter.setPromptPaused(prompt);
-            }
-            else {
-                agent.self_prompter.start(prompt);
-            }
+            // Conversations no longer pause self-prompting; they are answered in
+            // turn between goal steps, so the goal starts right away.
+            agent.self_prompter.start(prompt, checkInPrompt(prompt));
+        }
+    },
+    {
+        name: '!goalCheck',
+        description: `Set the completion check of the current goal, as "name@x,y,z" (checks: ${checkNames().join(', ')}). While a check is set, !endGoal only ends the goal when the check passes.`,
+        params: {
+            'check': { type: 'string', description: 'The check and its site, e.g. "workshop@18,99,32".' },
+        },
+        perform: async function (agent, spec) {
+            const check = parseCheck(spec);
+            if (!check) return `Unknown check "${spec}". Use one of: ${checkNames().map(n => n + '@x,y,z').join(', ')}.`;
+            agent.self_prompter.check = check;
+            await agent.history.save().catch(error => console.error(`${agent.name}: saving the goal check failed:`, error));
+            return `Goal check set: ${check.spec}. To end the goal, open a vote with !proposeEndGoal; once it passes, !endGoal ends it. Use !checkGoal to see where it stands.`;
         }
     },
     {
         name: '!endGoal',
-        description: 'Call when you have accomplished your goal. It will stop self-prompting and the current action. ',
+        description: 'Call when you have accomplished your goal. It will stop self-prompting and the current action. If the goal has a completion check, it only works after an end-goal vote on it has passed (open one with !proposeEndGoal); otherwise it returns an error and the goal keeps running.',
         perform: async function (agent) {
+            if (agent.self_prompter.check) return await endGoalByVote(agent);
             agent.self_prompter.stop();
             return 'Self-prompting stopped.';
+        }
+    },
+    {
+        name: '!proposeEndGoal',
+        description: 'When you think the team goal is done: runs the goal check, and if it passes opens an end-goal vote for every agent with your yes in it. When the vote passes, each agent calls !endGoal.',
+        perform: async function (agent) {
+            return await proposeEndGoal(agent);
+        }
+    },
+    {
+        name: '!createVote',
+        description: 'Ask the other agents to decide something together, for example a plan or who does what. Every agent in game votes. With no options it is a yes/no vote; with options separated by "|" (e.g. "north|south") each agent picks one. Rule: "unanimous", "majority" (yes/no only) or "plurality" (with options).',
+        params: {
+            'question': { type: 'string', description: 'What to decide.' },
+            'options': { type: 'string', description: 'Choices separated by "|", or "" for yes/no.' },
+            'rule': { type: 'string', description: '"unanimous", "majority" or "plurality".' },
+        },
+        perform: async function (agent, question, options, rule) {
+            const opts = String(options || '').split('|').map(s => s.trim()).filter(Boolean);
+            const res = await createVote({ question, options: opts.length ? opts : null, rule: String(rule || '').trim().toLowerCase() || (opts.length ? 'plurality' : 'majority') });
+            if (res.error) return res.error;
+            return `Opened ${res.vote.id} for ${res.vote.voters.join(', ')}. Cast your own ballot with !vote("${res.vote.id}", "...", "reason").`;
+        }
+    },
+    {
+        name: '!vote',
+        description: 'Cast or change your ballot in a vote: "yes", "no", one of its options, or "abstain" if you cannot judge, with a short reason. A yes on an end-goal vote counts only if the goal check passes for you. Voting the same way again changes nothing.',
+        params: {
+            'vote_id': { type: 'string', description: 'The vote id, e.g. "vote-3".' },
+            'choice': { type: 'string', description: '"yes", "no", one of the options, or "abstain".' },
+            'reason': { type: 'string', description: 'Why, in a few words.' },
+        },
+        perform: async function (agent, id, choice, reason) {
+            return await voteWithCheck(agent, id, choice, reason);
+        }
+    },
+    {
+        name: '!closeVote',
+        description: 'Withdraw an open vote you opened, e.g. because the question no longer applies.',
+        params: {
+            'vote_id': { type: 'string', description: 'The vote id.' },
+            'reason': { type: 'string', description: 'Why it is withdrawn.' },
+        },
+        perform: async function (agent, id, reason) {
+            return await closeOwnVote(agent, id, reason);
         }
     },
     {
@@ -413,11 +509,25 @@ export const actionsList = [
         perform: async function (agent, player_name, message) {
             if (!convoManager.isOtherAgent(player_name))
                 return player_name + ' is not a bot, cannot start conversation.';
-            if (convoManager.inConversation() && !convoManager.inConversation(player_name)) 
-                convoManager.forceEndCurrentConversation();
-            else if (convoManager.inConversation(player_name))
+            // Several conversations can be open at once; starting one no longer
+            // ends the others.
+            if (convoManager.inConversation(player_name))
                 agent.history.add('system', 'You are already in conversation with ' + player_name + '. Don\'t use this command to talk to them.');
             convoManager.startConversation(player_name, message);
+        }
+    },
+    {
+        name: '!groupMessage',
+        description: 'Send a message to every other bot in the game at once. Use for team updates and questions any teammate can answer. Put @ before a name (e.g. "@MCT_B, the pickaxe is ready") when the message is for that teammate: it wakes them if they are waiting (!wait). Use @all when it is for everyone. (FOR OTHER BOTS ONLY)',
+        params: {
+            'message': { type: 'string', description: 'The message to send to all other bots.' },
+        },
+        perform: async function (agent, message) {
+            const others = convoManager.getInGameAgents().filter(n => n !== agent.name);
+            if (others.length === 0)
+                return 'No other bots are in the game.';
+            convoManager.sendToGroup(message);
+            return `Sent to ${others.join(', ')}.`;
         }
     },
     {
