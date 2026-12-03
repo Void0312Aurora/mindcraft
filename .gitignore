@@ -31,5 +31,6 @@ run/
 .mct/
 client/observatory/build/
 client/observatory/.gradle/
+client/observatory/logs/
 config/mct-mvp/*.local.json
 src/mindcraft-py/__pycache__/

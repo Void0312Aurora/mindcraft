@@ -1,5 +1,5 @@
 diff --git a/node_modules/mineflayer-collectblock/lib/CollectBlock.js b/node_modules/mineflayer-collectblock/lib/CollectBlock.js
-index 445df38..e3311cf 100644
+index 445df38..0b55148 100644
 --- a/node_modules/mineflayer-collectblock/lib/CollectBlock.js
 +++ b/node_modules/mineflayer-collectblock/lib/CollectBlock.js
 @@ -20,7 +20,7 @@ const events_1 = require("events");
@@ -57,7 +57,15 @@ index 445df38..e3311cf 100644
              };
              if (this.bot.pathfinder == null) {
                  throw (0, Util_1.error)('UnresolvedDependency', 'The mineflayer-collectblock plugin relies on the mineflayer-pathfinder plugin to run!');
-@@ -196,6 +215,7 @@ class CollectBlock {
+@@ -189,13 +208,14 @@ class CollectBlock {
+             if (this.bot.tool == null) {
+                 throw (0, Util_1.error)('UnresolvedDependency', 'The mineflayer-collectblock plugin relies on the mineflayer-tool plugin to run!');
+             }
+-            if (this.movements != null) {
++            if (this.movements != null && this.bot.pathfinder.movements !== this.movements) {
+                 this.movements.dontMineUnderFallingBlock = false;
+                 this.movements.dontCreateFlow = false;
+                 this.bot.pathfinder.setMovements(this.movements);
              }
              if (!optionsFull.append)
                  yield this.cancelTask();
@@ -79,3 +87,8 @@ index 445df38..e3311cf 100644
              if (cb != null) {
                  // @ts-expect-error
                  this.bot.once('collectBlock_finished', cb);
+@@ -252,3 +278,4 @@ class CollectBlock {
+     }
+ }
+ exports.CollectBlock = CollectBlock;
++

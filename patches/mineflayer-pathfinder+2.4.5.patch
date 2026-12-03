@@ -1,18 +1,27 @@
 diff --git a/node_modules/mineflayer-pathfinder/index.js b/node_modules/mineflayer-pathfinder/index.js
-index b38bd30..2ca8205 100644
+index b38bd30..0e88a86 100644
 --- a/node_modules/mineflayer-pathfinder/index.js
 +++ b/node_modules/mineflayer-pathfinder/index.js
-@@ -14,6 +14,7 @@ const interactableBlocks = require('./lib/interactable.json')
- 
+@@ -14,6 +14,7 @@
+
  function inject (bot) {
    const waterType = bot.registry.blocksByName.water.id
 +  const lavaType = bot.registry.blocksByName.lava.id
    const ladderId = bot.registry.blocksByName.ladder.id
    const vineId = bot.registry.blocksByName.vine.id
    let stateMovements = new Movements(bot)
-@@ -61,6 +62,10 @@ function inject (bot) {
+@@ -26,6 +27,8 @@
+   let digging = false
+   let placing = false
+   let placingBlock = null
++  let placementGeneration = 0
++  let placementOperation = null
+   let lastNodeTime = performance.now()
+   let returningPos = null
+   let stopPathing = false
+@@ -61,6 +64,10 @@
    }
- 
+
    bot.pathfinder.getPathTo = (movements, goal, timeout) => {
 +    // Update lava avoidance based on current bot state
 +    if (movements.updateLavaAvoidance) {
@@ -21,7 +30,89 @@ index b38bd30..2ca8205 100644
      const generator = bot.pathfinder.getPathFromTo(movements, bot.entity.position, goal, { timeout })
      const { value: { result, astarContext: context } } = generator.next()
      astarContext = context
-@@ -170,6 +175,16 @@ function inject (bot) {
+@@ -120,6 +127,58 @@
+     bot.removeAllListeners('diggingCompleted', detectDiggingStopped)
+   }
+
++  // Invalidating a route never unlocks an asynchronous operation owned by it.
++  // Its finally block releases only the locks that operation acquired.
++  function invalidatePlacement () {
++    placementGeneration++
++    placementOperation = null
++    placing = false
++    placingBlock = null
++    returningPos = null
++  }
++
++  function isCurrentPlacement (operation) {
++    return placementOperation === operation && operation.generation === placementGeneration &&
++      operation.goal === stateGoal && !stopPathing
++  }
++
++  async function runPlacementOperation (operation) {
++    let failureReason = operation.block.useOne ? 'use_block_error' : 'equip_error'
++    try {
++      const target = operation.block
++      if (target.useOne) {
++        const reference = bot.blockAt(new Vec3(target.x, target.y, target.z))
++        if (!reference) throw new Error('Placement activation reference is unavailable')
++        await bot.activateBlock(reference)
++        if (!isCurrentPlacement(operation)) return
++        placingBlock = operation.node.toPlace.shift() || null
++        placing = placingBlock !== null
++      } else {
++        await bot.equip(operation.item, 'hand')
++        if (!isCurrentPlacement(operation)) return
++        failureReason = 'place_ref_missing'
++        const reference = bot.blockAt(new Vec3(target.x, target.y, target.z), false)
++        if (!reference) throw new Error('Placement reference is unavailable')
++        failureReason = 'place_error'
++        if (interactableBlocks.includes(reference.name)) bot.setControlState('sneak', true)
++        await bot.placeBlock(reference, new Vec3(target.dx, target.dy, target.dz))
++        if (!isCurrentPlacement(operation)) return
++        bot.setControlState('sneak', false)
++        bot.setControlState('jump', false)
++        if (bot.pathfinder.LOSWhenPlacingBlocks && target.returnPos) returningPos = target.returnPos.clone()
++        placing = false
++        placingBlock = null
++      }
++      lastNodeTime = performance.now()
++    } catch (error) {
++      // A late rejection from a cancelled route must not reset its successor.
++      if (isCurrentPlacement(operation)) resetPath(failureReason)
++    } finally {
++      for (const lock of operation.locks) lock.release()
++      if (placementOperation === operation) placementOperation = null
++    }
++  }
++
+   function resetPath (reason, clearStates = true) {
+     if (!stopPathing && path.length > 0) bot.emit('path_reset', reason)
+     path = []
+@@ -128,12 +187,9 @@
+       bot.on('diggingCompleted', detectDiggingStopped)
+       bot.stopDigging()
+     }
+-    placing = false
++    invalidatePlacement()
+     pathUpdated = false
+     astarContext = null
+-    lockEquipItem.release()
+-    lockPlaceBlock.release()
+-    lockUseBlock.release()
+     stateMovements.clearCollisionIndex()
+     if (clearStates) bot.clearControlStates()
+     if (stopPathing) return stop()
+@@ -161,6 +217,8 @@
+
+   bot.pathfinder.stop = () => {
+     stopPathing = true
++    // A placement has no traversable next node at which stop() can take effect.
++    if (placing || placementOperation) stop()
+   }
+
+   bot.on('physicsTick', monitorMovement)
+@@ -170,6 +228,16 @@
        const curPoint = path[i]
        if (curPoint.toBreak.length > 0 || curPoint.toPlace.length > 0) break
        const b = bot.blockAt(new Vec3(curPoint.x, curPoint.y, curPoint.z))
@@ -38,33 +129,113 @@ index b38bd30..2ca8205 100644
        if (b && (b.type === waterType || ((b.type === ladderId || b.type === vineId) && i + 1 < path.length && path[i + 1].y < curPoint.y))) {
          curPoint.x = Math.floor(curPoint.x) + 0.5
          curPoint.y = Math.floor(curPoint.y)
-@@ -524,6 +539,9 @@ function inject (bot) {
-         bot.activateBlock(bot.blockAt(new Vec3(placingBlock.x, placingBlock.y, placingBlock.z))).then(() => {
-           lockUseBlock.release()
-           placingBlock = nextPoint.toPlace.shift()
-+          if (!placingBlock) {
-+            placing = false
-+          }
-         }, err => {
-           console.error(err)
-           lockUseBlock.release()
-@@ -550,6 +568,7 @@ function inject (bot) {
-             lockEquipItem.release()
-             const refBlock = bot.blockAt(new Vec3(placingBlock.x, placingBlock.y, placingBlock.z), false)
-             if (!lockPlaceBlock.tryAcquire()) return
-+            bot.world.setBlockStateId(refBlock.position.offset(placingBlock.dx, placingBlock.dy, placingBlock.dz), 1)
-             if (interactableBlocks.includes(refBlock.name)) {
-               bot.setControlState('sneak', true)
-             }
-@@ -557,6 +576,7 @@ function inject (bot) {
-               .then(function () {
-                 // Dont release Sneak if the block placement was not successful
-                 bot.setControlState('sneak', false)
-+                bot.setControlState('jump', false)
-                 if (bot.pathfinder.LOSWhenPlacingBlocks && placingBlock.returnPos) returningPos = placingBlock.returnPos.clone()
-               })
-               .catch(_ignoreError => {
-@@ -576,7 +596,7 @@ function inject (bot) {
+@@ -389,6 +457,7 @@
+
+   function stop () {
+     stopPathing = false
++    invalidatePlacement()
+     stateGoal = null
+     path = []
+     bot.emit('path_stop')
+@@ -518,65 +587,55 @@
+         fullStop()
+       }
+
+-      // Open gates or doors
+-      if (placingBlock?.useOne) {
+-        if (!lockUseBlock.tryAcquire()) return
+-        bot.activateBlock(bot.blockAt(new Vec3(placingBlock.x, placingBlock.y, placingBlock.z))).then(() => {
+-          lockUseBlock.release()
+-          placingBlock = nextPoint.toPlace.shift()
+-        }, err => {
+-          console.error(err)
+-          lockUseBlock.release()
+-        })
++      // A pending callback owns this operation across physics ticks. A busy
++      // lock means wait, not resetPath() (which would invalidate its owner).
++      if (placementOperation) return
++      if (!placingBlock) {
++        resetPath('place_target_missing')
+         return
+       }
+-      const block = stateMovements.getScaffoldingItem()
+-      if (!block) {
+-        resetPath('no_scaffolding_blocks')
+-        return
+-      }
+-      if (bot.pathfinder.LOSWhenPlacingBlocks && placingBlock.y === bot.entity.position.floored().y - 1 && placingBlock.dy === 0) {
+-        if (!moveToEdge(new Vec3(placingBlock.x, placingBlock.y, placingBlock.z), new Vec3(placingBlock.dx, 0, placingBlock.dz))) return
+-      }
+-      let canPlace = true
+-      if (placingBlock.jump) {
+-        bot.setControlState('jump', true)
+-        canPlace = placingBlock.y + 1 < bot.entity.position.y
+-      }
+-      if (canPlace) {
+-        if (!lockEquipItem.tryAcquire()) return
+-        bot.equip(block, 'hand')
+-          .then(function () {
+-            lockEquipItem.release()
+-            const refBlock = bot.blockAt(new Vec3(placingBlock.x, placingBlock.y, placingBlock.z), false)
+-            if (!lockPlaceBlock.tryAcquire()) return
+-            if (interactableBlocks.includes(refBlock.name)) {
+-              bot.setControlState('sneak', true)
+-            }
+-            bot.placeBlock(refBlock, new Vec3(placingBlock.dx, placingBlock.dy, placingBlock.dz))
+-              .then(function () {
+-                // Dont release Sneak if the block placement was not successful
+-                bot.setControlState('sneak', false)
+-                if (bot.pathfinder.LOSWhenPlacingBlocks && placingBlock.returnPos) returningPos = placingBlock.returnPos.clone()
+-              })
+-              .catch(_ignoreError => {
+-                resetPath('place_error')
+-              })
+-              .then(() => {
+-                lockPlaceBlock.release()
+-                placing = false
+-                lastNodeTime = performance.now()
+-              })
+-          })
+-          .catch(_ignoreError => {})
+-      }
++      const target = { ...placingBlock }
++      const locks = []
++      const acquire = lock => {
++        if (!lock.tryAcquire()) return false
++        locks.push(lock)
++        return true
++      }
++      let item = null
++      if (target.useOne) {
++        if (!acquire(lockUseBlock)) return
++      } else {
++        item = stateMovements.getScaffoldingItem()
++        if (!item) {
++          resetPath('no_scaffolding_blocks')
++          return
++        }
++        if (bot.pathfinder.LOSWhenPlacingBlocks && target.y === bot.entity.position.floored().y - 1 && target.dy === 0) {
++          if (!moveToEdge(new Vec3(target.x, target.y, target.z), new Vec3(target.dx, 0, target.dz))) return
++        }
++        if (target.jump) {
++          bot.setControlState('jump', true)
++          if (target.y + 1 >= bot.entity.position.y) return
++        }
++        // Hold both locks until placement settles, including across resets.
++        // A new route may wait for this operation but cannot steal its locks.
++        if (!acquire(lockEquipItem)) return
++        if (!acquire(lockPlaceBlock)) {
++          for (const lock of locks) lock.release()
++          return
++        }
++      }
++      const operation = { generation: placementGeneration, goal: stateGoal,
++        node: nextPoint, block: target, item, locks }
++      placementOperation = operation
++      void runPlacementOperation(operation)
+       return
+     }
+
      let dx = nextPoint.x - p.x
      const dy = nextPoint.y - p.y
      let dz = nextPoint.z - p.z
@@ -73,16 +244,39 @@ index b38bd30..2ca8205 100644
        // arrived at next point
        lastNodeTime = performance.now()
        if (stopPathing) {
-@@ -611,6 +631,9 @@ function inject (bot) {
+@@ -609,6 +668,9 @@
+     bot.setControlState('jump', false)
+
      if (bot.entity.isInWater) {
-       bot.setControlState('jump', true)
-       bot.setControlState('sprint', false)
-+    } else if (bot.entity.isInLava) {
 +      bot.setControlState('jump', true)
 +      bot.setControlState('sprint', false)
++    } else if (bot.entity.isInLava) {
+       bot.setControlState('jump', true)
+       bot.setControlState('sprint', false)
      } else if (stateMovements.allowSprinting && physics.canStraightLine(path, true)) {
-       bot.setControlState('jump', false)
-       bot.setControlState('sprint', true)
+diff --git a/node_modules/mineflayer-pathfinder/lib/goto.js b/node_modules/mineflayer-pathfinder/lib/goto.js
+index 0b8b9de..f55a83d 100644
+--- a/node_modules/mineflayer-pathfinder/lib/goto.js
++++ b/node_modules/mineflayer-pathfinder/lib/goto.js
+@@ -20,9 +20,10 @@ function goto (bot, goal) {
+     }
+
+     function noPathListener (results) {
+-      if (results.path.length === 0) {
+-        cleanup()
+-      } else if (results.status === 'noPath') {
++      // An empty partial path is an unfinished search, not an arrival. The
++      // old check resolved here and let collectblock call dig() from an
++      // unreachable position, producing repeated Digging aborted errors.
++      if (results.status === 'noPath') {
+         cleanup(error('NoPath', 'No path to the goal!'))
+       } else if (results.status === 'timeout') {
+         cleanup(error('Timeout', 'Took to long to decide path to goal!'))
+@@ -65,3 +66,4 @@ function goto (bot, goal) {
+ }
+
+ module.exports = goto
++
 diff --git a/node_modules/mineflayer-pathfinder/lib/movements.js b/node_modules/mineflayer-pathfinder/lib/movements.js
 index a7e3505..84a0841 100644
 --- a/node_modules/mineflayer-pathfinder/lib/movements.js
@@ -92,17 +286,17 @@ index a7e3505..84a0841 100644
      if (registry.blocksByName.cobweb) this.blocksToAvoid.add(registry.blocksByName.cobweb.id)
      if (registry.blocksByName.web) this.blocksToAvoid.add(registry.blocksByName.web.id)
 -    this.blocksToAvoid.add(registry.blocksByName.lava.id)
-+    
++
 +    // Only avoid lava if bot is not currently in lava
 +    // Check if bot.entity exists and is initialized
 +    if (!bot.entity || !bot.entity.isInLava) {
 +      this.blocksToAvoid.add(registry.blocksByName.lava.id)
 +    }
- 
+
      this.liquids = new Set()
      this.liquids.add(registry.blocksByName.water.id)
 @@ -62,7 +67,13 @@ class Movements {
- 
+
      this.climbables = new Set()
      this.climbables.add(registry.blocksByName.ladder.id)
 -    // this.climbables.add(registry.blocksByName.vine.id)
@@ -114,24 +308,24 @@ index a7e3505..84a0841 100644
 +    if (registry.blocksByName.cave_vines) this.climbables.add(registry.blocksByName.cave_vines.id)
 +    if (registry.blocksByName.cave_vines_plant) this.climbables.add(registry.blocksByName.cave_vines_plant.id)
      this.emptyBlocks = new Set()
- 
+
      this.replaceables = new Set()
 @@ -92,13 +103,15 @@ class Movements {
        }
      })
      registry.blocksArray.forEach(block => {
 -      if (this.interactableBlocks.has(block.name) && block.name.toLowerCase().includes('gate') && !block.name.toLowerCase().includes('iron')) {
-+      if (this.interactableBlocks.has(block.name) 
++      if (this.interactableBlocks.has(block.name)
 +        && (block.name.toLowerCase().includes('gate') || block.name.toLowerCase().includes('door') || block.name.toLowerCase().includes('trapdoor'))
 +        && !block.name.toLowerCase().includes('iron')) {
          // console.info(block)
          this.openable.add(block.id)
        }
      })
- 
+
 -    this.canOpenDoors = false // Causes issues. Probably due to none paper servers.
 +    this.canOpenDoors = true
- 
+
      this.exclusionAreasStep = []
      this.exclusionAreasBreak = []
 @@ -230,8 +243,13 @@ class Movements {
@@ -140,11 +334,11 @@ index a7e3505..84a0841 100644
      b.climbable = this.climbables.has(b.type)
 -    b.safe = (b.boundingBox === 'empty' || b.climbable || this.carpets.has(b.type)) && !this.blocksToAvoid.has(b.type)
 -    b.physical = b.boundingBox === 'block' && !this.fences.has(b.type)
-+    
++
 +    // Enhanced trapdoor logic - open trapdoors are safe to pass through
 +    const isOpenTrapdoor = this.openable.has(b.type) && b.name.includes('trapdoor') && b._properties?.open === true
 +    const isClosedTrapdoor = this.openable.has(b.type) && b.name.includes('trapdoor') && b._properties?.open !== true
-+    
++
 +    b.safe = (b.boundingBox === 'empty' || b.climbable || this.carpets.has(b.type) || isOpenTrapdoor) && !this.blocksToAvoid.has(b.type)
 +    b.physical = (b.boundingBox === 'block' && !this.fences.has(b.type)) || isClosedTrapdoor
      b.replaceable = this.replaceables.has(b.type) && !b.physical
@@ -168,11 +362,11 @@ index a7e3505..84a0841 100644
 +
      if (!this.safeToBreak(block)) return 100 // Can't break, so can't move
      toBreak.push(block.position)
- 
+
 @@ -387,8 +417,8 @@ class Movements {
      cost += this.safeOrBreak(blockB, toBreak)
      if (cost > 100) return
- 
+
 -    // Open fence gates
 -    if (this.canOpenDoors && blockC.openable && blockC.shapes && blockC.shapes.length !== 0) {
 +    // Open fence gates and doors
@@ -183,29 +377,29 @@ index a7e3505..84a0841 100644
 @@ -554,6 +584,54 @@ class Movements {
      neighbors.push(new Move(node.x, node.y + 1, node.z, node.remainingBlocks - toPlace.length, cost, toBreak, toPlace))
    }
- 
+
 +  getMoveClimbUpThroughTrapdoor (node, neighbors) {
 +    const blockCurrent = this.getBlock(node, 0, 0, 0) // Current position (should be climbable)
 +    const blockAbove = this.getBlock(node, 0, 1, 0) // Block directly above
 +    const blockCeiling = this.getBlock(node, 0, 2, 0) // Trapdoor or ceiling block
-+    
++
 +    // Only attempt this move if we're on a climbable block (ladder/vine)
 +    if (!blockCurrent.climbable) return
-+    
++
 +    // Check if there's a closed trapdoor above us
 +    if (!blockCeiling.openable || blockCeiling._properties?.open === true) return
-+    
++
 +    let cost = 2 // Base cost for climbing up and opening trapdoor
 +    const toBreak = []
 +    const toPlace = []
-+    
++
 +    // Make sure we can break/pass through the block above if needed
 +    cost += this.safeOrBreak(blockAbove, toBreak)
 +    if (cost > 100) return
-+    
++
 +    // Add cost for opening the trapdoor
 +    toPlace.push({ x: node.x, y: node.y + 2, z: node.z, dx: 0, dy: 0, dz: 0, useOne: true })
-+    
++
 +    neighbors.push(new Move(node.x, node.y + 2, node.z, node.remainingBlocks - toPlace.length, cost, toBreak, toPlace))
 +  }
 +
@@ -213,22 +407,22 @@ index a7e3505..84a0841 100644
 +  getMoveClimbTop (node, neighbors) {
 +    const blockCurrent = this.getBlock(node, 0, 0, 0) // Current position (should be climbable)
 +    const blockAbove = this.getBlock(node, 0, 1, 0) // Block directly above
-+    
++
 +    // Only attempt this move if we're on a climbable block (ladder/vine)
 +    if (!blockCurrent.climbable) return
-+    
++
 +    // Check if we can step on top of the ladder/vine and then jump up
 +    if (!blockAbove.safe) return
-+    
++
 +    let cost = 2 // Cost for climbing to top of ladder and jumping
 +    const toBreak = []
 +    const toPlace = []
-+    
++
 +    // Check if there's space to jump up from the top of the ladder
 +    const blockJumpTarget = this.getBlock(node, 0, 2, 0)
 +    cost += this.safeOrBreak(blockJumpTarget, toBreak)
 +    if (cost > 100) return
-+    
++
 +    neighbors.push(new Move(node.x, node.y + 2, node.z, node.remainingBlocks - toPlace.length, cost, toBreak, toPlace))
 +  }
 +
@@ -238,7 +432,7 @@ index a7e3505..84a0841 100644
 @@ -656,8 +734,27 @@ class Movements {
      this.getMoveDown(node, neighbors)
      this.getMoveUp(node, neighbors)
- 
+
 +    // Enhanced climbing moves for ladders, vines, and trapdoors
 +    this.getMoveClimbUpThroughTrapdoor(node, neighbors)
 +    this.getMoveClimbTop(node, neighbors)
@@ -250,7 +444,7 @@ index a7e3505..84a0841 100644
 +  updateLavaAvoidance () {
 +    const registry = this.bot.registry
 +    const lavaId = registry.blocksByName.lava.id
-+    
++
 +    // Check if bot.entity exists and is initialized
 +    if (this.bot.entity && this.bot.entity.isInLava) {
 +      // If bot is in lava, allow pathfinding through lava to escape
@@ -261,5 +455,5 @@ index a7e3505..84a0841 100644
 +    }
 +  }
  }
- 
+
  module.exports = Movements
