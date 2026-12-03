@@ -38,7 +38,12 @@ export class History {
     }
 
     getHistory() { // expects an Examples object
-        return JSON.parse(JSON.stringify(this.turns));
+        // Turns contain only role/content strings. A JSON round-trip here
+        // duplicated the entire context on every decision and briefly held
+        // both the serialized string and parsed copy, which amplified heap
+        // pressure during long runs. Callers still receive a private array
+        // and private turn objects, while immutable strings are shared.
+        return this.turns.map(turn => ({ ...turn }));
     }
 
     // Rough token count of the turns: about 3.7 characters per token for this

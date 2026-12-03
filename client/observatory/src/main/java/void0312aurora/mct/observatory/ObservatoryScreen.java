@@ -57,7 +57,7 @@ final class ObservatoryScreen extends BaseOwoScreen<FlowLayout> {
       var state = MctObservatoryClient.STATE;
       run = state.runId;
       eventList.clearChildren();
-      eventList.child(Components.label(Component.literal("运行 " + run + "\n角色 " + state.selectedAgent + "\n记录序号 " + state.sequence)).maxWidth(Math.max(100, width * 2 / 5 - 35)));
+       eventList.child(Components.label(Component.literal("运行 " + run + "\n角色 " + state.selectedAgent + "\n记录序号 " + state.sequence + "\n连接 " + MctObservatoryClient.lastStatus)).maxWidth(Math.max(100, width * 2 / 5 - 35)));
       List<JsonObject> events = state.events.stream().filter(this::matches).toList();
       for (int i = events.size() - 1, count = 0; i >= 0 && count < 80; i--, count++) {
          JsonObject e = events.get(i);
@@ -74,11 +74,12 @@ final class ObservatoryScreen extends BaseOwoScreen<FlowLayout> {
    }
 
    private boolean matches(JsonObject e) {
-      if (!MctObservatoryClient.STATE.selectedAgent.equals(ObservatoryState.string(e, "agent_id", ""))) return false;
+       String agent = ObservatoryState.string(e, "agent_id", "");
+       if (!agent.isBlank() && !MctObservatoryClient.STATE.selectedAgent.equals(agent)) return false;
       String kind = ObservatoryState.string(e, "kind", "");
       return switch (filter) {
-         case 1 -> kind.startsWith("decision.") || kind.startsWith("action.") || kind.startsWith("code.");
-         case 2 -> kind.startsWith("navigation.");
+          case 1 -> kind.startsWith("autonomy.goal.") || kind.startsWith("goal.") || kind.startsWith("decision.") || kind.startsWith("intent.") || kind.startsWith("task.") || kind.startsWith("action.") || kind.startsWith("evidence.") || kind.startsWith("verification.") || kind.startsWith("code.");
+          case 2 -> kind.startsWith("navigation.") || kind.equals("autonomy.goal.preview") || kind.equals("autonomy.goal.context") || kind.equals("observation.recorded") || kind.equals("belief.updated");
          case 3 -> true;
          default -> !kind.equals("agent.position_sample") && !kind.equals("agent.state_snapshot") && !kind.equals("navigation.path_update");
       };
@@ -89,7 +90,15 @@ final class ObservatoryScreen extends BaseOwoScreen<FlowLayout> {
       String id = ObservatoryState.string(e, "id", "");
       detail(friendly(ObservatoryState.string(e, "kind", "")), 0x63E4DC);
       detail("来源: " + ObservatoryState.string(e, "source", "unknown") + " / " + ObservatoryState.string(e, "origin", "unknown"), 0xF6B93B);
-      detail("事件: " + id + "\n时间: " + ObservatoryState.string(e, "observed_at", "unknown")
+      var trace = MctObservatoryClient.STATE.selected();
+       detail("统一链: Intent " + compact(trace == null ? "" : trace.intentId)
+          + " / Task " + compact(trace == null ? "" : trace.taskId)
+           + " / Verification " + compact(trace == null ? "" : trace.verificationState), 0xB8E6FF);
+       if (trace != null) {
+          detail("Root " + trace.rootGoalId + " / " + trace.rootState + "\nSession " + trace.sessionState + " " + trace.sessionReason + "\nPlan " + trace.planId + "\nChoice input " + trace.choiceInput, 0xB8E6FF);
+          detail("Life " + trace.life + "\nBreath facts " + trace.bodyFacts, 0xAAAAAA);
+       }
+       detail("事件: " + id + "\n时间: " + ObservatoryState.string(e, "observed_at", "unknown")
          + "\n动作: " + ObservatoryState.string(e, "action_id", "—")
          + "\n目标: " + ObservatoryState.string(e, "goal_id", "—"), 0xDDDDDD);
       JsonObject payload = ObservatoryState.object(e, "payload").deepCopy();
@@ -128,9 +137,35 @@ final class ObservatoryScreen extends BaseOwoScreen<FlowLayout> {
       if (eventList != null && !run.equals(MctObservatoryClient.STATE.runId)) { selectedId = ""; refresh(); }
    }
 
+   private static String compact(String value) { return value == null || value.isBlank() ? "—" : (value.length() > 18 ? value.substring(0, 18) + "…" : value); }
+
    private static String friendly(String kind) {
       return switch (kind) {
-         case "decision.requested" -> "收到任务 / 触发";
+         case "observation.recorded" -> "观察记录";
+          case "belief.updated" -> "Belief 更新";
+          case "decision.made" -> "Decision 生成";
+          case "intent.created" -> "Intent 创建";
+          case "intent.admitted" -> "Intent 接纳";
+          case "task.created" -> "Task 创建";
+          case "task.claimed" -> "Task Lease 获取";
+          case "task.started" -> "Task 开始";
+          case "task.evidence" -> "Task Evidence";
+          case "task.verified" -> "Task 已验证";
+          case "evidence.recorded" -> "Evidence 记录";
+          case "verification.completed" -> "Verification 完成";
+          case "goal.opened" -> "冻结 Root 打开";
+          case "goal.verification.completed" -> "Root 当前世界验收";
+          case "autonomy.goal.started" -> "通用目标会话开始";
+          case "autonomy.goal.context" -> "通用目标决策上下文";
+          case "autonomy.goal.decision" -> "通用目标模型选择";
+          case "autonomy.goal.preview" -> "真实路径预览";
+          case "autonomy.goal.tool_result" -> "通用目标工具反馈";
+          case "autonomy.goal.verification" -> "Root 当前验收候选";
+          case "autonomy.goal.model_failed" -> "模型会话失败";
+          case "autonomy.goal.finished" -> "角色决策会话结束";
+          case "autonomy.goal.group.finished" -> "全组排空后 Root 终态";
+          case "bootstrap.life_changed" -> "身体生命阶段记录";
+          case "decision.requested" -> "收到任务 / 触发";
          case "decision.completed" -> "决策 / 脚本指令";
          case "action.started" -> "动作开始";
          case "action.completed" -> "动作完成";

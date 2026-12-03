@@ -12,6 +12,7 @@ import org.joml.Matrix4f;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Predicate;
 
 /**
  * World-space path geometry for the Observatory.
@@ -36,21 +37,72 @@ final class TrailGeometryRenderer {
 
    static void render(WorldRenderContext context,
                       Iterable<ObservatoryState.Trace> traces,
-                      String dimension) {
+                      String dimension,
+                      int clientViewDistance,
+                      Predicate<Vec3> loaded) {
       if (context.matrixStack() == null || context.camera() == null) return;
       Vec3 camera = context.camera().getPosition();
       Matrix4f pose = context.matrixStack().last().pose();
       for (ObservatoryState.Trace trace : traces) {
-         drawObserved(trace, dimension, camera, pose);
-         drawPlanned(trace, dimension, camera, pose);
-         drawGoals(trace, dimension, camera, pose);
+         drawObserved(trace, dimension, camera, pose, clientViewDistance, loaded);
+         drawPlanned(trace, dimension, camera, pose, clientViewDistance, loaded);
+         drawGoals(trace, dimension, camera, pose, clientViewDistance, loaded);
       }
    }
 
-   private static void drawGoals(ObservatoryState.Trace trace, String dimension, Vec3 camera, Matrix4f pose) {
+   static boolean isVisible(Vec3 point, Vec3 camera, int clientViewDistance, Predicate<Vec3> loaded) {
+      int cameraChunkX = ((int) Math.floor(camera.x)) >> 4;
+      int cameraChunkZ = ((int) Math.floor(camera.z)) >> 4;
+      int pointChunkX = ((int) Math.floor(point.x)) >> 4;
+      int pointChunkZ = ((int) Math.floor(point.z)) >> 4;
+      return Math.abs(pointChunkX - cameraChunkX) <= clientViewDistance
+         && Math.abs(pointChunkZ - cameraChunkZ) <= clientViewDistance
+         && loaded.test(point);
+   }
+
+   /**
+    * Restrict world-space overlays to the same chunk window the client can
+    * render, then split at chunks the server has not sent to this client.
+    * Interpolation prevents a long telemetry sample gap from bridging an
+    * unloaded region.
+    */
+   static List<List<Vec3>> visibleSegmentsFor(List<ObservatoryState.Sample> samples,
+                                               String dimension,
+                                               Vec3 camera,
+                                               int clientViewDistance,
+                                               Predicate<Vec3> loaded) {
+      List<List<Vec3>> result = new ArrayList<>();
+      for (List<Vec3> source : ObservatoryState.observedSegmentsFor(samples, dimension)) {
+         if (source.size() == 1) {
+            Vec3 only = source.get(0);
+            if (isVisible(only, camera, clientViewDistance, loaded)) result.add(new ArrayList<>(List.of(only)));
+            continue;
+         }
+         List<Vec3> visible = new ArrayList<>();
+         for (int i = 0; i + 1 < source.size(); i++) {
+            Vec3 start = source.get(i), end = source.get(i + 1);
+            int steps = Math.max(1, (int) Math.ceil(start.distanceTo(end)));
+            for (int step = 0; step <= steps; step++) {
+               Vec3 point = start.lerp(end, (double) step / steps);
+               if (isVisible(point, camera, clientViewDistance, loaded)) {
+                  if (visible.isEmpty() || visible.get(visible.size() - 1).distanceToSqr(point) > 1.0E-8D) visible.add(point);
+               } else if (!visible.isEmpty()) {
+                  result.add(visible);
+                  visible = new ArrayList<>();
+               }
+            }
+         }
+         if (!visible.isEmpty()) result.add(visible);
+      }
+      return result;
+   }
+
+   private static void drawGoals(ObservatoryState.Trace trace, String dimension, Vec3 camera, Matrix4f pose,
+                                 int clientViewDistance, Predicate<Vec3> loaded) {
       BufferBuilder buffer = Tesselator.getInstance().getBuilder();
       buffer.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
       for (ObservatoryState.Goal goal : ObservatoryMarkers.visibleGoals(trace, dimension)) {
+         if (!isVisible(goal.position, camera, clientViewDistance, loaded)) continue;
          Vec3 center = goal.position.add(0, 0.25, 0);
          int color = ObservatoryMarkers.goalColor(goal.status);
          for (int i = 0; i < 24; i++) {
@@ -64,10 +116,12 @@ final class TrailGeometryRenderer {
    }
 
    private static void drawObserved(ObservatoryState.Trace trace, String dimension,
-                                    Vec3 camera, Matrix4f pose) {
-      List<List<Vec3>> segments = ObservatoryState.observedSegmentsFor(trace.observed, dimension);
+                                    Vec3 camera, Matrix4f pose, int clientViewDistance, Predicate<Vec3> loaded) {
+      List<List<Vec3>> segments = visibleSegmentsFor(trace.observed, dimension, camera, clientViewDistance, loaded);
+      List<Vec3> markers = ObservatoryState.pointsFor(trace.observed, dimension).stream()
+         .filter(point -> isVisible(point, camera, clientViewDistance, loaded)).toList();
       if (segments.stream().noneMatch(points -> points.size() >= 2)) {
-         drawObservedMarkers(ObservatoryState.pointsFor(trace.observed, dimension), trace.color, camera, pose);
+         drawObservedMarkers(markers, trace.color, camera, pose);
          return;
       }
       BufferBuilder buffer = Tesselator.getInstance().getBuilder();
@@ -79,37 +133,39 @@ final class TrailGeometryRenderer {
          }
       }
       BufferUploader.drawWithShader(buffer.end());
-      drawObservedMarkers(ObservatoryState.pointsFor(trace.observed, dimension), trace.color, camera, pose);
+      drawObservedMarkers(markers, trace.color, camera, pose);
    }
 
    private static void drawPlanned(ObservatoryState.Trace trace, String dimension,
-                                   Vec3 camera, Matrix4f pose) {
-      List<Vec3> points = ObservatoryState.pointsFor(trace.planned, dimension);
-      if (points.size() < 2) return;
+                                   Vec3 camera, Matrix4f pose, int clientViewDistance, Predicate<Vec3> loaded) {
+      List<List<Vec3>> segments = visibleSegmentsFor(trace.planned, dimension, camera, clientViewDistance, loaded);
+      if (segments.stream().noneMatch(points -> points.size() >= 2)) return;
 
       BufferBuilder buffer = Tesselator.getInstance().getBuilder();
       buffer.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
-      double distanceBefore = 0.0D;
-      for (int i = 0; i + 1 < points.size(); i++) {
-         Vec3 start = lifted(points.get(i));
-         Vec3 end = lifted(points.get(i + 1));
-         Vec3 delta = end.subtract(start);
-         double segmentLength = delta.length();
-         if (segmentLength <= 1.0E-6D) continue;
-         drawRibbon(buffer, pose, camera, start, end, 0xFFFFFF, 0.68F, PLANNED_LINE_WIDTH);
+      for (List<Vec3> points : segments) {
+         double distanceBefore = 0.0D;
+         for (int i = 0; i + 1 < points.size(); i++) {
+            Vec3 start = lifted(points.get(i));
+            Vec3 end = lifted(points.get(i + 1));
+            Vec3 delta = end.subtract(start);
+            double segmentLength = delta.length();
+            if (segmentLength <= 1.0E-6D) continue;
+            drawRibbon(buffer, pose, camera, start, end, 0xFFFFFF, 0.68F, PLANNED_LINE_WIDTH);
 
-         double distanceAfter = distanceBefore + segmentLength;
-         int firstArrow = (int) Math.floor(distanceBefore / ARROW_SPACING) + 1;
-         int lastArrow = (int) Math.floor(distanceAfter / ARROW_SPACING);
-         Vec3 direction = delta.scale(1.0D / segmentLength);
-         for (int k = firstArrow; k <= lastArrow; k++) {
-            double target = k * ARROW_SPACING;
-            double u = (target - distanceBefore) / segmentLength;
-            if (u < 0.0D || u > 1.0D) continue;
-            Vec3 tip = start.lerp(end, u);
-            drawArrow(buffer, pose, camera, tip, direction, 0xFFFFFF, 0.95F);
+            double distanceAfter = distanceBefore + segmentLength;
+            int firstArrow = (int) Math.floor(distanceBefore / ARROW_SPACING) + 1;
+            int lastArrow = (int) Math.floor(distanceAfter / ARROW_SPACING);
+            Vec3 direction = delta.scale(1.0D / segmentLength);
+            for (int k = firstArrow; k <= lastArrow; k++) {
+               double target = k * ARROW_SPACING;
+               double u = (target - distanceBefore) / segmentLength;
+               if (u < 0.0D || u > 1.0D) continue;
+               Vec3 tip = start.lerp(end, u);
+               drawArrow(buffer, pose, camera, tip, direction, 0xFFFFFF, 0.95F);
+            }
+            distanceBefore = distanceAfter;
          }
-         distanceBefore = distanceAfter;
       }
       BufferUploader.drawWithShader(buffer.end());
    }

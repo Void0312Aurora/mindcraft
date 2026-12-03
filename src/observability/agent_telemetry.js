@@ -1,8 +1,10 @@
-import { sendTelemetry } from '../agent/mindserver_proxy.js';
+import { sendTelemetry, startCoordinationAction, heartbeatCoordinationAction, finishCoordinationAction } from '../agent/mindserver_proxy.js';
+import { getHeapStatistics } from 'node:v8';
 
 const telemetryEnabled = () => globalThis.process?.env?.MCT_TELEMETRY === '1';
 const textEnabled = () => globalThis.process?.env?.MCT_TELEMETRY_TEXT === '1';
 const SAMPLE_INTERVAL_MS = 1000;
+const MEMORY_INTERVAL_MS = 10000;
 const MAX_PATH_POINTS = 256;
 
 function positionOf(value) {
@@ -11,12 +13,23 @@ function positionOf(value) {
     return { x: Number(value.x.toFixed(2)), y: Number(value.y.toFixed(2)), z: Number(value.z.toFixed(2)) };
 }
 
+function routePoint(value) {
+    const point = positionOf(value);
+    if (!point) return null;
+    const break_count = Array.isArray(value.toBreak) ? value.toBreak.length : 0;
+    const place_count = Array.isArray(value.toPlace) ? value.toPlace.length : 0;
+    const jump = value.jump === true;
+    if (!break_count && !place_count && !jump) return point;
+    return { ...point, break_count, place_count, jump };
+}
+
 function goalSummary(goal) {
     if (!goal) return null;
     const result = { type: goal.constructor?.name || 'Goal' };
     for (const key of ['x', 'y', 'z', 'range', 'rangeSq', 'distance']) {
         if (Number.isFinite(goal[key])) result[key] = goal[key];
     }
+    if (goal.mode) result.mode = goal.mode;
     if (goal.entity?.username) result.entity = goal.entity.username;
     return result;
 }
@@ -40,10 +53,13 @@ export class AgentTelemetry {
         this.goalId = null;
         this.pathId = null;
         this.activeActionId = null;
-        this.lastPathEmitAt = 0;
+        this.coordinationBindings = new Map();
+        this.coordinationStarts = new Map();
+        this.coordinationHeartbeatMs = 10_000;
         this.lastPathSignature = null;
         this.sampleTimer = null;
         this.lastSample = null;
+        this.lastMemoryEmitAt = 0;
         this.pendingSegmentBreak = false;
         this.attached = false;
     }
@@ -51,6 +67,7 @@ export class AgentTelemetry {
     emit(kind, payload = {}, fields = {}) {
         if (!telemetryEnabled()) return;
         const bot = this.agent.bot;
+
         sendTelemetry({
             id: fields.id || null,
             schema_version: 'mct-observation/v1',
@@ -74,6 +91,11 @@ export class AgentTelemetry {
         this.attached = true;
         const bot = this.agent.bot;
 
+        this.navigationListener = record => {
+            this.emit(`navigation.${record.phase}`, record, { source: 'mindcraft-navigation', origin: 'controller' });
+        };
+        bot.on('mct_navigation', this.navigationListener);
+
         bot.on('goal_updated', (goal, dynamic) => {
             if (!goal) return; // Clearing navigation is not a new spatial goal.
             this.goalId = `${this.idPrefix}-goal-${++this.goalSequence}`;
@@ -86,7 +108,15 @@ export class AgentTelemetry {
         });
         bot.on('path_update', result => {
             const path = Array.isArray(result?.path) ? result.path : [];
-            const route = path.slice(0, MAX_PATH_POINTS).map(positionOf).filter(Boolean);
+            this.lastSearch = {
+                status: result?.status || 'unknown',
+                visited_nodes: Number.isFinite(result?.visitedNodes) ? result.visitedNodes : null,
+                generated_nodes: Number.isFinite(result?.generatedNodes) ? result.generatedNodes : null,
+                search_time_ms: Number.isFinite(result?.time) ? result.time : null,
+                route_points: path.length,
+            };
+            const route = path.slice(0, MAX_PATH_POINTS).map(routePoint).filter(Boolean);
+            const action_node = route.find(node => node.break_count || node.place_count || node.jump) || null;
             const signature = JSON.stringify({
                 status: result?.status || 'unknown',
                 length: path.length,
@@ -100,10 +130,12 @@ export class AgentTelemetry {
             this.lastPathEmitAt = now;
             this.lastPathSignature = signature;
             this.emit('navigation.path_update', {
+                ...this.lastSearch,
                 status: result?.status || 'unknown',
                 cost: Number.isFinite(result?.cost) ? result.cost : null,
                 time: Number.isFinite(result?.time) ? result.time : null,
                 route,
+                action_node,
                 truncated: path.length > MAX_PATH_POINTS
             }, { source: 'mineflayer-pathfinder', origin: 'controller',
                 parent_ids: this.goalId ? [`${this.goalId}:set`] : [] });
@@ -170,6 +202,8 @@ export class AgentTelemetry {
     detach() {
         if (this.sampleTimer) clearInterval(this.sampleTimer);
         this.sampleTimer = null;
+        if (this.navigationListener) this.agent.bot?.removeListener('mct_navigation', this.navigationListener);
+        this.navigationListener = null;
     }
 
     timeBoundary(event, day) {
@@ -181,6 +215,30 @@ export class AgentTelemetry {
 
     samplePosition() {
         const bot = this.agent.bot;
+        const now = Date.now();
+        if (now - this.lastMemoryEmitAt >= MEMORY_INTERVAL_MS) {
+            this.lastMemoryEmitAt = now;
+            const memory = globalThis.process?.memoryUsage?.();
+            if (memory) this.emit('runtime.memory', {
+                rss_bytes: memory.rss,
+                heap_total_bytes: memory.heapTotal,
+                heap_used_bytes: memory.heapUsed,
+                external_bytes: memory.external,
+                array_buffers_bytes: memory.arrayBuffers,
+                pid: globalThis.process.pid,
+                uptime_seconds: globalThis.process.uptime(),
+                heap_limit_bytes: getHeapStatistics().heap_size_limit,
+                history_turns: this.agent.history?.turns?.length ?? null,
+                history_chars: this.agent.history?.turns?.reduce((sum, turn) => sum + (turn.content?.length || 0), 0) ?? null,
+                history_budget_tokens: this.agent.history?.budget_tokens ?? null,
+                bot_output_chars: bot?.output?.length ?? null,
+                known_entities: bot?.entities ? Object.keys(bot.entities).length : null,
+                loaded_columns: typeof bot?.world?.getColumns === 'function' ? bot.world.getColumns().length : null,
+                navigation_listeners: typeof bot?.listenerCount === 'function'
+                    ? Object.fromEntries(['path_update', 'goal_reached', 'path_stop', 'collectBlock_finished'].map(event => [event, bot.listenerCount(event)])) : null,
+                last_search: this.lastSearch || null,
+            }, { source: 'node', origin: 'runtime' });
+        }
         const position = positionOf(bot?.entity?.position);
         if (!position) return;
         const previous = this.lastSample;
@@ -235,6 +293,55 @@ export class AgentTelemetry {
         return decisionId;
     }
 
+    _coordinationEnabled() {
+        return globalThis.process?.env?.MCT_COORDINATION !== '0';
+    }
+
+    _startCoordinationAction(actionId, label) {
+        if (!this._coordinationEnabled()) return Promise.resolve(null);
+        const pending = Promise.resolve(startCoordinationAction({ action_id: actionId, actionId, label }))
+            .then(response => {
+                const result = response?.result;
+                const task = result?.matched && result.task;
+                if (!task?.lease) return response;
+                const binding = {
+                    taskId: task.id,
+                    leaseId: task.lease.id,
+                    revision: task.revision,
+                    actionId,
+                    heartbeatTimer: null,
+                };
+                binding.heartbeatTimer = setInterval(() => {
+                    heartbeatCoordinationAction({ action_id: actionId, actionId }).catch(() => {});
+                }, this.coordinationHeartbeatMs);
+                binding.heartbeatTimer.unref?.();
+                this.coordinationBindings.set(actionId, binding);
+                return response;
+            })
+            .catch(() => null);
+        this.coordinationStarts.set(actionId, pending);
+        return pending;
+    }
+
+    _finishCoordinationAction(actionId, result) {
+        if (!this._coordinationEnabled() || !actionId) return;
+        const pending = this.coordinationStarts.get(actionId) || Promise.resolve(null);
+        Promise.resolve(pending).then(() => {
+            const binding = this.coordinationBindings.get(actionId);
+            if (binding?.heartbeatTimer) clearInterval(binding.heartbeatTimer);
+            this.coordinationBindings.delete(actionId);
+            this.coordinationStarts.delete(actionId);
+            if (!binding) return null;
+            return finishCoordinationAction({
+                action_id: actionId,
+                actionId,
+                success: result?.success === true,
+                interrupted: result?.interrupted === true,
+                timedout: result?.timedout === true,
+            });
+        }).catch(() => {});
+    }
+
     actionStarted(label, decisionId = null) {
         const actionId = `${this.idPrefix}-action-${++this.actionSequence}`;
         // The next action has not assigned a target yet. Do not attribute the
@@ -247,6 +354,7 @@ export class AgentTelemetry {
             id: `${actionId}:started`,
             parent_ids: decisionId ? [`${decisionId}:completed`] : []
         });
+        this._startCoordinationAction(actionId, label);
         return actionId;
     }
 
@@ -266,6 +374,7 @@ export class AgentTelemetry {
         });
         this.lastActionEndId = `${actionId}:${suffix}`;
         if (this.activeActionId === actionId) this.activeActionId = null;
+        this._finishCoordinationAction(actionId, result);
     }
 
     actionFailed(actionId, error) {
@@ -275,6 +384,7 @@ export class AgentTelemetry {
         });
         this.lastActionEndId = `${actionId}:failed`;
         if (this.activeActionId === actionId) this.activeActionId = null;
+        this._finishCoordinationAction(actionId, { success: false, interrupted: false, timedout: false });
     }
 
     /** Id of the most recent action end, consumed by the follow-up decision. */

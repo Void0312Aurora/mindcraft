@@ -10,13 +10,16 @@ import net.minecraft.world.phys.Vec3;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Predicate;
 
 /** Client-side labels; creates no blocks or display entities in the server. */
 final class ObservatoryMarkers {
    // BufferBuilder owns native memory. Reuse it across labels and frames.
    private static final MultiBufferSource.BufferSource LABEL_BUFFERS = MultiBufferSource.immediate(new BufferBuilder(2048));
-   static void render(WorldRenderContext context, ObservatoryState.Trace trace, String dimension) {
+   static void render(WorldRenderContext context, ObservatoryState.Trace trace, String dimension,
+                      int clientViewDistance, Predicate<Vec3> loaded) {
       if (context.matrixStack() == null) return;
+      Vec3 camera = context.camera().getPosition();
       Vec3 position = trace.position;
       if (context.world() != null) {
          for (var player : context.world().players()) {
@@ -25,13 +28,15 @@ final class ObservatoryMarkers {
             }
          }
       }
-      if (position != null && ObservatoryState.sameDimension(trace.dimension, dimension)) {
+      if (position != null && ObservatoryState.sameDimension(trace.dimension, dimension)
+         && TrailGeometryRenderer.isVisible(position, camera, clientViewDistance, loaded)) {
          label(context, position.add(0, 3.1, 0), trace.agent + " | " + trace.actionState, trace.color);
          label(context, position.add(0, 2.75, 0), "HP " + MctObservatoryClient.value(trace.health)
             + "  Food " + MctObservatoryClient.value(trace.hunger) + " | " + trace.action, 0xFFFFFF);
       }
       for (ObservatoryState.Goal goal : visibleGoals(trace, dimension)) {
-         label(context, goal.position.add(0, 1.6, 0), "目标 " + status(goal.status), goalColor(goal.status));
+         if (!TrailGeometryRenderer.isVisible(goal.position, camera, clientViewDistance, loaded)) continue;
+          label(context, goal.position.add(0, 1.6, 0), "目标 " + (goal.criterionId.isBlank() ? "" : goal.subject + ":" + goal.criterionId + " ") + status(goal.status), goalColor(goal.status));
       }
    }
 
@@ -40,7 +45,7 @@ final class ObservatoryMarkers {
       List<ObservatoryState.Goal> result = new ArrayList<>();
       for (int i = trace.goals.size() - 1; i >= 0; i--) {
          var goal = trace.goals.get(i);
-         if (ObservatoryState.sameDimension(goal.dimension, dimension)
+         if (goal.position != null && ObservatoryState.sameDimension(goal.dimension, dimension)
             && result.stream().noneMatch(other -> other.position.distanceToSqr(goal.position) < 0.01)) result.add(goal);
       }
       return result;
@@ -49,7 +54,7 @@ final class ObservatoryMarkers {
    static int goalColor(String status) {
       return switch (status) {
          case "arrived" -> 0x68E8A1;
-         case "failed", "interrupted" -> 0xFF7979;
+          case "failed", "interrupted", "not_verified", "model_unavailable", "budget_exhausted" -> 0xFF7979;
          case "superseded", "stopped" -> 0xAAAAAA;
          default -> 0xF6B93B;
       };
@@ -59,7 +64,13 @@ final class ObservatoryMarkers {
          case "arrived" -> "已抵达";
          case "failed" -> "失败";
          case "interrupted" -> "已中断";
-         case "superseded" -> "已替换";
+          case "superseded" -> "已替换";
+          case "candidate_verified", "verified_current" -> "候选已验收";
+          case "not_verified" -> "当前未满足";
+          case "paused" -> "已暂停";
+          case "stopped" -> "会话停止";
+          case "model_unavailable" -> "模型会话失败";
+          case "budget_exhausted" -> "预算已用尽";
          default -> "进行中";
       };
    }

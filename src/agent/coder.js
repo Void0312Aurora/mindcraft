@@ -49,6 +49,11 @@ export class Coder {
             let res = await this.agent.prompter.promptCoding(messages_copy);
             if (this.agent.bot.interrupt_code)
                 return null;
+            if (res === null) {
+                telemetry?.codeAttempt(attempt, null, 'busy', 'A coding request is already in flight.');
+                return 'Action could not start because another coding request is already in flight.';
+            }
+            if (typeof res !== 'string') res = String(res ?? '');
             let contains_code = res.indexOf('```') !== -1;
             if (!contains_code) {
                 telemetry?.codeAttempt(attempt, null, 'no_code', res);
