@@ -3,61 +3,33 @@ import * as world from "./world.js";
 import pf from 'mineflayer-pathfinder';
 import Vec3 from 'vec3';
 import settings from "../../../settings.js";
+import { applyMovementPolicy, applyTerrainPolicy, useNavigationHarvestTools } from './navigation.js';
+import { makeMovements, avoidHazards } from './skill_movement.js';
+import { log } from './skill_core.js';
+import * as navigationSkills from './skill_navigation.js';
+import { resourceGroupFor, resourceExclusionRadius, isGroundLevelWoodTarget, woodClusterFor, workCellKey,
+    reserveResource, releaseResourceLease, keepResourceLeaseAlive } from './skill_resources.js';
+export { makeMovements, avoidHazards } from './skill_movement.js';
+export { log } from './skill_core.js';
+export { isGroundLevelWoodTarget, woodClusterFor, workCellKey } from './skill_resources.js';
+export * from './skill_navigation.js';
 
-// Pathfinder movements for every skill. pathfinder 2.4.5 only avoids fire,
-// cobwebs and lava: pointed_dripstone has a 'block' bounding box, so it counts as
-// a floor and the bot walks or drops onto it (async run 13: MCT_B was impaled on
-// a stalagmite at (18, 83, 7) on its second pass through the same tunnel).
-// Four rules, because the pathfinder reaches the cell four ways:
-// - blocksToAvoid: the bot's body never enters the dripstone cell;
-// - a step exclusion: no walk, jump or parkour move ends standing on it;
-// - the drop-down landing: getMoveDropDown and getMoveDown take their landing
-//   cell from getLandingBlock and never check exclusions for it, so a drop onto
-//   a stalagmite is refused there;
-// - parkour jumps, which never check the cell they land in: moves that end on
-//   top of a stalagmite are dropped from the neighbor list.
-// Path checks must use success paths and the move's own (floored) cell: the
-// path the bot follows is post-processed onto block tops, so standing on the
-// tip at (18, 83, 7) shows as (18.44, 83.69, 7.44).
-export function makeMovements(bot) {
-    const movements = new pf.Movements(bot);
-    avoidHazards(bot, movements);
-    return movements;
-}
-
-export function avoidHazards(bot, movements) {
-    if (!movements || movements._hazardsAvoided) return movements;
-    movements._hazardsAvoided = true;
-    const dripstone = bot.registry?.blocksByName?.pointed_dripstone?.id;
-    if (dripstone == null) return movements;
-    movements.blocksToAvoid.add(dripstone);
-    movements.exclusionAreasStep.push(block => {
-        const below = block.position && bot.blockAt(block.position.offset(0, -1, 0), false);
-        return below?.type === dripstone ? 100 : 0;
-    });
-    const getLandingBlock = movements.getLandingBlock.bind(movements);
-    movements.getLandingBlock = (node, dir) => {
-        const landing = getLandingBlock(node, dir);
-        return landing && movements.exclusionStep(landing) >= 100 ? null : landing;
-    };
-    // Parkour jumps add the step exclusion for the cells they pass, but not for
-    // the cell they land in, so a jump onto the stalagmite slipped through all
-    // of the above (live check 2026-10-31: (18,84,5) -> (18,84,7), cost 1).
-    // Drop any move that ends standing on a stalagmite, whatever its kind.
-    const getNeighbors = movements.getNeighbors.bind(movements);
-    movements.getNeighbors = node => getNeighbors(node).filter(move => {
-        const below = bot.blockAt(new Vec3(move.x, move.y - 1, move.z), false);
-        return below?.type !== dripstone;
-    });
-    return movements;
-}
+const goToGoal = navigationSkills.goToGoal;
+const goToPosition = navigationSkills.goToPosition;
+const goToNearestBlock = navigationSkills.goToNearestBlock;
+const goToNearestEntity = navigationSkills.goToNearestEntity;
+const goToPlayer = navigationSkills.goToPlayer;
+const followPlayer = navigationSkills.followPlayer;
+const moveAway = navigationSkills.moveAway;
+const escapeEnclosure = navigationSkills.escapeEnclosure;
+const moveAwayFromEntity = navigationSkills.moveAwayFromEntity;
+const avoidEnemies = navigationSkills.avoidEnemies;
+const stay = navigationSkills.stay;
+const useDoor = navigationSkills.useDoor;
+const goToBed = navigationSkills.goToBed;
 
 const blockPlaceDelay = settings.block_place_delay == null ? 0 : settings.block_place_delay;
 const useDelay = blockPlaceDelay > 0;
-
-export function log(bot, message) {
-    bot.output += message + '\n';
-}
 
 async function autoLight(bot) {
     if (world.shouldPlaceTorch(bot)) {
@@ -193,6 +165,16 @@ export async function craftRecipe(bot, itemName, num=1) {
     }
 
     const recipe = recipes[0];
+    let tableLease = null;
+    if (craftingTable) {
+        tableLease = await reserveResource(bot, 'crafting_table', craftingTable, {
+            kind: 'work', ttlMs: 30_000, radius: 1
+        });
+        if (!tableLease.granted) {
+            log(bot, `Crafting table at ${craftingTable.position} is reserved by another agent.`);
+            return false;
+        }
+    }
     console.log('crafting...');
     //Check that the agent has sufficient items to use the recipe `num` times.
     const inventory = world.getInventoryCounts(bot); //Items in the agents inventory
@@ -201,11 +183,16 @@ export async function craftRecipe(bot, itemName, num=1) {
     const craftCount = Math.min(craftLimit.num, num);
     const before = world.getInventoryCounts(bot)[itemName] || 0;
 
-    await bot.craft(recipe, craftCount, craftingTable);
-    // bot.craft() writes the result into the local window before the server
-    // confirms it, so the count read right away can be an item that never existed.
-    // Wait for the server's inventory sync, then report what it says.
-    const after = await serverConfirmedCount(bot, itemName);
+    let after;
+    try {
+        await bot.craft(recipe, craftCount, craftingTable);
+        // bot.craft() writes the result into the local window before the server
+        // confirms it, so the count read right away can be an item that never existed.
+        // Wait for the server's inventory sync, then report what it says.
+        after = await serverConfirmedCount(bot, itemName);
+    } finally {
+        await releaseResourceLease(tableLease);
+    }
     if (after <= before) {
         log(bot, `Crafting ${itemName} did not take effect on the server: you still have ${after} ${itemName}. Check your inventory and try again.`);
         if (placedTable) {
@@ -286,14 +273,24 @@ export async function smeltItem(bot, itemName, num=1) {
         log(bot, `There is no furnace nearby and you have no furnace.`)
         return false;
     }
+    const furnaceLease = await reserveResource(bot, 'furnace', furnaceBlock, {
+        kind: 'work', ttlMs: 120_000, radius: 1
+    });
+    if (!furnaceLease.granted) {
+        log(bot, `Furnace at ${furnaceBlock.position} is reserved by another agent.`);
+        return false;
+    }
+    let furnace = null;
+    try {
     if (bot.entity.position.distanceTo(furnaceBlock.position) > 4) {
-        await goToNearestBlock(bot, 'furnace', 4, furnaceRange);
+        const reached = await goToNearestBlock(bot, 'furnace', 4, furnaceRange);
+        if (!reached || bot.interrupt_code) return false;
     }
     bot.modes.pause('unstuck');
     await bot.lookAt(furnaceBlock.position);
 
     console.log('smelting...');
-    const furnace = await bot.openFurnace(furnaceBlock);
+    furnace = await bot.openFurnace(furnaceBlock);
     // check if the furnace is already smelting something
     let input_item = furnace.inputItem();
     if (input_item && input_item.type !== mc.getItemId(itemName) && input_item.count > 0) {
@@ -368,7 +365,7 @@ export async function smeltItem(bot, itemName, num=1) {
     }
 
     await bot.closeWindow(furnace);
-
+    furnace = null;
     if (placedFurnace) {
         await collectBlock(bot, 'furnace', 1);
     }
@@ -382,6 +379,10 @@ export async function smeltItem(bot, itemName, num=1) {
     }
     log(bot, `Successfully smelted ${itemName}, got ${total} ${mc.getItemName(smelted_item.type)}.`);
     return true;
+    } finally {
+        if (furnace) await bot.closeWindow(furnace).catch(() => {});
+        await releaseResourceLease(furnaceLease);
+    }
 }
 
 export async function clearNearestFurnace(bot) {
@@ -397,13 +398,23 @@ export async function clearNearestFurnace(bot) {
         log(bot, `No furnace nearby to clear.`);
         return false;
     }
+    const furnaceLease = await reserveResource(bot, 'furnace', furnaceBlock, {
+        kind: 'work', ttlMs: 30_000, radius: 1
+    });
+    if (!furnaceLease.granted) {
+        log(bot, `Furnace at ${furnaceBlock.position} is reserved by another agent.`);
+        return false;
+    }
+    try {
     if (bot.entity.position.distanceTo(furnaceBlock.position) > 4) {
-        await goToNearestBlock(bot, 'furnace', 4, 32);
+        const reached = await goToNearestBlock(bot, 'furnace', 4, 32);
+        if (!reached || bot.interrupt_code) return false;
     }
 
     console.log('clearing furnace...');
     const furnace = await bot.openFurnace(furnaceBlock);
     console.log('opened furnace...')
+    try {
     // take the items out of the furnace
     let smelted_item, intput_item, fuel_item;
     if (furnace.outputItem())
@@ -418,6 +429,12 @@ export async function clearNearestFurnace(bot) {
     let fuel_name = fuel_item ? `${fuel_item.count} ${fuel_item.name}` : `0 fuel items`;
     log(bot, `Cleared furnace, received ${smelted_name}, ${input_name}, and ${fuel_name}.`);
     return true;
+    } finally {
+        await bot.closeWindow(furnace).catch(() => {});
+    }
+    } finally {
+        await releaseResourceLease(furnaceLease);
+    }
 
 }
 
@@ -453,6 +470,14 @@ export async function attackEntity(bot, entity, kill=true) {
      * await skills.attackEntity(bot, entity);
      **/
 
+    const lease = await reserveResource(bot, `entity:${entity?.name || 'target'}`, entity, {
+        kind: 'entity_attack', ttlMs: 30_000, radius: 2
+    });
+    if (!lease.granted) {
+        log(bot, `Skipped ${entity?.name || 'entity'}: another agent is already engaging it.`);
+        return false;
+    }
+    try {
     let pos = entity.position;
     await equipHighestAttack(bot)
 
@@ -477,6 +502,9 @@ export async function attackEntity(bot, entity, kill=true) {
         log(bot, `Successfully killed ${entity.name}.`);
         await pickupNearbyItems(bot);
         return true;
+    }
+    } finally {
+        await releaseResourceLease(lease);
     }
 }
 
@@ -555,31 +583,59 @@ export async function collectBlock(bot, blockType, num=1, exclude=null) {
     const isLiquid = blockType === 'lava' || blockType === 'water';
 
     let collected = 0;
+    const failedTargets = new Set();
+    const leases = new Map();
+    let skippedElevatedWood = false;
+    const targetKey = block => `${block.position.x},${block.position.y},${block.position.z}`;
+    const collectionBaseY = Math.floor(bot.entity.position.y);
 
-    const movements = makeMovements(bot);
+    // Use the same movement object for target selection and collectblock's
+    // internal navigation.  Previously collectblock installed its own
+    // Movements instance on every block, resetting the pathfinder between
+    // attempts and aborting an in-progress dig.
+    // Wood collection may dig through a local obstruction, but it must not
+    // invent a tower route. Elevated logs are filtered above; this policy also
+    // disables scaffolding so a low trunk failure ends the attempt instead of
+    // turning into a climb.
+    const isWoodCollection = resourceGroupFor(blockType) === 'wood';
+    const collectionPolicy = isWoodCollection ? 'dig' : 'dig_build';
+    const movements = applyTerrainPolicy(applyMovementPolicy(makeMovements(bot), collectionPolicy), bot, {
+        terrain: isWoodCollection ? 'surface' : 'none',
+    });
     movements.dontMineUnderFallingBlock = false;
     movements.dontCreateFlow = true;
+    avoidHazards(bot, movements);
+    const restoreHarvestTools = useNavigationHarvestTools(bot);
+    bot.pathfinder.setMovements(movements);
+    if (bot.collectBlock) bot.collectBlock.movements = movements;
 
     // Blocks to ignore safety for, usually next to lava/water
     const unsafeBlocks = ['obsidian'];
 
-    for (let i=0; i<num; i++) {
+    try {
+      for (let i=0; i<num; i++) {
         // a stop must end the loop wherever it lands (async run 13: MCT_B kept
         // collecting after !stop and was killed 25 s later)
         if (bot.interrupt_code)
             break;
         bot.skillStep = `collectBlock ${blockType}: find block`;
         let blocks = world.getNearestBlocksWhere(bot, block => {
+            if (!block) return false;
             if (!blocktypes.includes(block.name)) {
+                return false;
+            }
+            if (!isGroundLevelWoodTarget(bot, block, collectionBaseY)) {
+                skippedElevatedWood = true;
                 return false;
             }
             if (exclude) {
                 for (let position of exclude) {
-                    if (block.position.x === position.x && block.position.y === position.y && block.position.z === position.z) {
+                    if (block.position && block.position.x === position.x && block.position.y === position.y && block.position.z === position.z) {
                         return false;
                     }
                 }
             }
+            if (block.position && failedTargets.has(targetKey(block))) return false;
             if (isLiquid) {
                 // collect only source blocks
                 return block.metadata === 0;
@@ -593,9 +649,27 @@ export async function collectBlock(bot, blockType, num=1, exclude=null) {
                 log(bot, `No ${blockType} nearby to collect.`);
             else
                 log(bot, `No more ${blockType} nearby to collect.`);
+            if (skippedElevatedWood)
+                log(bot, `Skipped elevated ${blockType} targets above the current standing level; choose another tree instead of climbing the crown.`);
             break;
         }
         const block = blocks[0];
+        const key = targetKey(block);
+        const lease = await reserveResource(bot, blockType, block, { kind: 'collect', ttlMs: 120_000 });
+        if (!lease.granted) {
+            failedTargets.add(key);
+            const owner = lease.owner ? ` Agent ${lease.owner} is already working nearby.` : '';
+            log(bot, `Skipped ${blockType} at ${key}: another agent reserved this resource cluster.${owner}`);
+            continue;
+        }
+        if (lease.token) {
+            // A tree-level claim renews as each adjacent log is selected. Keep
+            // one heartbeat per server lease instead of starting another timer
+            // for every block in the same tree.
+            const existingLease = leases.get(lease.token);
+            if (existingLease) existingLease.expires_at = lease.expires_at;
+            else leases.set(lease.token, keepResourceLeaseAlive(lease, 120_000));
+        }
         bot.skillStep = `collectBlock ${blockType}: equip tool`;
         await bot.tool.equipForBlock(block);
         if (isLiquid) {
@@ -617,17 +691,22 @@ export async function collectBlock(bot, blockType, num=1, exclude=null) {
                 success = await useToolOnBlock(bot, 'bucket', block);
             }
             else if (mc.mustCollectManually(blockType)) {
-                await goToPosition(bot, block.position.x, block.position.y, block.position.z, 2);
+                const reached = await goToPosition(bot, block.position.x, block.position.y, block.position.z, 2);
+                if (!reached) throw new Error(`Could not reach ${blockType} at ${key}.`);
                 await bot.dig(block);
                 await pickupNearbyItems(bot);
-                success = true;
+                const remaining = bot.blockAt(block.position, false);
+                success = !remaining || !blocktypes.includes(remaining.name);
             }
             else {
                 bot.skillStep = `collectBlock ${blockType}: collectBlock.collect at ${block.position}`;
-                // the plugin paths with its own Movements
-                avoidHazards(bot, bot.collectBlock.movements);
                 await bot.collectBlock.collect(block);
-                success = true;
+                const remaining = bot.blockAt(block.position, false);
+                success = !remaining || !blocktypes.includes(remaining.name);
+            }
+            if (!success) {
+                failedTargets.add(key);
+                log(bot, `Failed to verify removal of ${blockType} at ${key}; skipping this target.`);
             }
             if (success)
                 collected++;
@@ -639,6 +718,7 @@ export async function collectBlock(bot, blockType, num=1, exclude=null) {
                 break;
             }
             else {
+                failedTargets.add(key);
                 log(bot, `Failed to collect ${blockType}: ${err}.`);
                 // `continue` would skip the interrupt check below
                 if (bot.interrupt_code)
@@ -649,8 +729,12 @@ export async function collectBlock(bot, blockType, num=1, exclude=null) {
         
         if (bot.interrupt_code)
             break;  
+      }
+    } finally {
+      bot.skillStep = null;
+      restoreHarvestTools();
+      for (const lease of leases.values()) await releaseResourceLease(lease);
     }
-    bot.skillStep = null;
     log(bot, `Collected ${collected} ${blockType}.`);
     return collected > 0;
 }
@@ -664,10 +748,24 @@ export async function pickupNearbyItems(bot) {
      * await skills.pickupNearbyItems(bot);
      **/
     const distance = 8;
-    const getNearestItem = bot => bot.nearestEntity(entity => entity.name === 'item' && bot.entity.position.distanceTo(entity.position) < distance);
+    const skippedItems = new Set();
+    const getNearestItem = bot => bot.nearestEntity(entity => entity.name === 'item'
+        && !skippedItems.has(entity)
+        && bot.entity.position.distanceTo(entity.position) < distance);
     let nearestItem = getNearestItem(bot);
     let pickedUp = 0;
     while (nearestItem) {
+        const dropped = nearestItem.getDroppedItem?.();
+        const itemLease = await reserveResource(bot, `item:${dropped?.name || 'drop'}`, nearestItem, {
+            kind: 'pickup', ttlMs: 15_000, radius: 1.5
+        });
+        if (!itemLease.granted) {
+            skippedItems.add(nearestItem);
+            nearestItem = getNearestItem(bot);
+            continue;
+        }
+        const activeItemLease = keepResourceLeaseAlive(itemLease, 15_000);
+        try {
         let movements = makeMovements(bot);
         movements.canDig = false;
         bot.pathfinder.setMovements(movements);
@@ -676,16 +774,21 @@ export async function pickupNearbyItems(bot) {
         let prev = nearestItem;
         nearestItem = getNearestItem(bot);
         if (prev === nearestItem) {
-            break;
+            skippedItems.add(prev);
+            nearestItem = getNearestItem(bot);
+            continue;
         }
         pickedUp++;
+        } finally {
+            await releaseResourceLease(activeItemLease);
+        }
     }
     log(bot, `Picked up ${pickedUp} items.`);
-    return true;
+    return pickedUp > 0;
 }
 
 
-export async function breakBlockAt(bot, x, y, z) {
+export async function breakBlockAt(bot, x, y, z, options = {}) {
     /**
      * Break the block at the given position. Will use the bot's equipped item.
      * @param {MinecraftBot} bot, reference to the minecraft bot.
@@ -699,6 +802,25 @@ export async function breakBlockAt(bot, x, y, z) {
      **/
     if (x == null || y == null || z == null) throw new Error('Invalid position to break block at.');
     let block = bot.blockAt(Vec3(x, y, z));
+    if (!block) {
+        log(bot, `Cannot inspect block at ${x}, ${y}, ${z}.`);
+        return false;
+    }
+    if (block.name === 'air' || block.name === 'water' || block.name === 'lava') {
+        log(bot, `Skipping block at x:${x.toFixed(1)}, y:${y.toFixed(1)}, z:${z.toFixed(1)} because it is ${block.name}.`);
+        return false;
+    }
+    const ownsLease = !options.lease;
+    const breakLease = options.lease || await reserveResource(bot, block.name, block, {
+        // Breaking a block is a work-cell mutation. Keep it in the same
+        // namespace as placement/tilling so those operations cannot race.
+        kind: 'work', ttlMs: 30_000, radius: resourceExclusionRadius(block.name, 'work')
+    });
+    if (!breakLease.granted) {
+        log(bot, `Skipped breaking ${block.name} at ${block.position}: another agent reserved this work cell.`);
+        return false;
+    }
+    try {
     if (block.name !== 'air' && block.name !== 'water' && block.name !== 'lava') {
         if (bot.modes.isOn('cheat')) {
             if (useDelay) { await new Promise(resolve => setTimeout(resolve, blockPlaceDelay)); }
@@ -732,6 +854,9 @@ export async function breakBlockAt(bot, x, y, z) {
         return false;
     }
     return true;
+    } finally {
+        if (ownsLease) await releaseResourceLease(breakLease);
+    }
 }
 
 
@@ -755,10 +880,29 @@ export async function placeBlock(bot, blockType, x, y, z, placeOn='bottom', dont
 
     if (blockType === 'air') {
         log(bot, `Placing air (removing block) at ${target_dest}.`);
-        return await breakBlockAt(bot, x, y, z);
+        const removalLease = await reserveResource(bot, 'air', target_dest, {
+            kind: 'work', ttlMs: 30_000, radius: 1
+        });
+        if (!removalLease.granted) {
+            log(bot, `Work cell ${target_dest} is reserved by another agent.`);
+            return false;
+        }
+        try {
+            return await breakBlockAt(bot, x, y, z, { lease: removalLease });
+        } finally {
+            await releaseResourceLease(removalLease);
+        }
     }
 
     if (bot.modes.isOn('cheat') && !dontCheat) {
+        const cheatLease = await reserveResource(bot, blockType, target_dest, {
+            kind: 'work', ttlMs: 30_000, radius: resourceExclusionRadius(blockType, 'work')
+        });
+        if (!cheatLease.granted) {
+            log(bot, `Skipped placing ${blockType} at ${target_dest}: another agent reserved this work cell.`);
+            return false;
+        }
+        try {
         if (bot.restrict_to_inventory) {
             let block = bot.inventory.findInventoryItem(blockType);
             if (!block) {
@@ -804,6 +948,9 @@ export async function placeBlock(bot, blockType, x, y, z, placeOn='bottom', dont
             bot.chat('/setblock ' + Math.floor(x) + ' ' + Math.floor(y) + ' ' + Math.floor(z-1) + ' ' + blockType + '[part=head]');
         log(bot, `Used /setblock to place ${blockType} at ${target_dest}.`);
         return true;
+        } finally {
+            await releaseResourceLease(cheatLease);
+        }
     }
 
     let item_name = blockType;
@@ -832,10 +979,18 @@ export async function placeBlock(bot, blockType, x, y, z, placeOn='bottom', dont
         log(bot, `${blockType} already at ${targetBlock.position}.`);
         return false;
     }
+    const placementLease = await reserveResource(bot, blockType, target_dest, {
+        kind: 'work', ttlMs: 30_000, radius: resourceExclusionRadius(blockType, 'work')
+    });
+    if (!placementLease.granted) {
+        log(bot, `Skipped placing ${blockType} at ${target_dest}: another agent reserved this work cell.`);
+        return false;
+    }
+    try {
     const empty_blocks = ['air', 'water', 'lava', 'grass', 'short_grass', 'tall_grass', 'snow', 'dead_bush', 'fern'];
     if (!empty_blocks.includes(targetBlock.name)) {
         log(bot, `${targetBlock.name} in the way at ${targetBlock.position}.`);
-        const removed = await breakBlockAt(bot, x, y, z);
+        const removed = await breakBlockAt(bot, x, y, z, { lease: placementLease });
         if (!removed) {
             log(bot, `Cannot place ${blockType} at ${targetBlock.position}: block in the way.`);
             return false;
@@ -925,6 +1080,9 @@ export async function placeBlock(bot, blockType, x, y, z, placeOn='bottom', dont
     } catch (err) {
         log(bot, `Failed to place ${blockType} at ${target_dest}.`);
         return false;
+    }
+    } finally {
+        await releaseResourceLease(placementLease);
     }
 }
 
@@ -1021,18 +1179,33 @@ export async function putInChest(bot, itemName, num=-1) {
         log(bot, `Could not find a chest nearby.`);
         return false;
     }
+    const chestLease = await reserveResource(bot, 'chest', chest, {
+        kind: 'work', ttlMs: 30_000, radius: 1
+    });
+    if (!chestLease.granted) {
+        log(bot, `Chest at ${chest.position} is reserved by another agent.`);
+        return false;
+    }
+    let chestContainer = null;
+    try {
     let item = bot.inventory.findInventoryItem(itemName);
     if (!item) {
         log(bot, `You do not have any ${itemName} to put in the chest.`);
         return false;
     }
     let to_put = num === -1 ? item.count : Math.min(num, item.count);
-    await goToPosition(bot, chest.position.x, chest.position.y, chest.position.z, 2);
-    const chestContainer = await bot.openContainer(chest);
+    const reached = await goToPosition(bot, chest.position.x, chest.position.y, chest.position.z, 2);
+    if (!reached || bot.interrupt_code) return false;
+    chestContainer = await bot.openContainer(chest);
     await chestContainer.deposit(item.type, null, to_put);
     await chestContainer.close();
+    chestContainer = null;
     log(bot, `Successfully put ${to_put} ${itemName} in the chest.`);
     return true;
+    } finally {
+        if (chestContainer) await chestContainer.close().catch(() => {});
+        await releaseResourceLease(chestLease);
+    }
 }
 
 export async function takeFromChest(bot, itemName, num=-1) {
@@ -1050,14 +1223,25 @@ export async function takeFromChest(bot, itemName, num=-1) {
         log(bot, `Could not find a chest nearby.`);
         return false;
     }
-    await goToPosition(bot, chest.position.x, chest.position.y, chest.position.z, 2);
-    const chestContainer = await bot.openContainer(chest);
+    const chestLease = await reserveResource(bot, 'chest', chest, {
+        kind: 'work', ttlMs: 30_000, radius: 1
+    });
+    if (!chestLease.granted) {
+        log(bot, `Chest at ${chest.position} is reserved by another agent.`);
+        return false;
+    }
+    let chestContainer = null;
+    try {
+    const reached = await goToPosition(bot, chest.position.x, chest.position.y, chest.position.z, 2);
+    if (!reached || bot.interrupt_code) return false;
+    chestContainer = await bot.openContainer(chest);
     
     // Find all matching items in the chest
     let matchingItems = chestContainer.containerItems().filter(item => item.name === itemName);
     if (matchingItems.length === 0) {
         log(bot, `Could not find any ${itemName} in the chest.`);
         await chestContainer.close();
+        chestContainer = null;
         return false;
     }
     
@@ -1077,8 +1261,13 @@ export async function takeFromChest(bot, itemName, num=-1) {
     }
     
     await chestContainer.close();
+    chestContainer = null;
     log(bot, `Successfully took ${totalTaken} ${itemName} from the chest.`);
     return totalTaken > 0;
+    } finally {
+        if (chestContainer) await chestContainer.close().catch(() => {});
+        await releaseResourceLease(chestLease);
+    }
 }
 
 export async function viewChest(bot) {
@@ -1094,8 +1283,18 @@ export async function viewChest(bot) {
         log(bot, `Could not find a chest nearby.`);
         return false;
     }
-    await goToPosition(bot, chest.position.x, chest.position.y, chest.position.z, 2);
-    const chestContainer = await bot.openContainer(chest);
+    const chestLease = await reserveResource(bot, 'chest', chest, {
+        kind: 'work', ttlMs: 30_000, radius: 1
+    });
+    if (!chestLease.granted) {
+        log(bot, `Chest at ${chest.position} is reserved by another agent.`);
+        return false;
+    }
+    let chestContainer = null;
+    try {
+    const reached = await goToPosition(bot, chest.position.x, chest.position.y, chest.position.z, 2);
+    if (!reached || bot.interrupt_code) return false;
+    chestContainer = await bot.openContainer(chest);
     let items = chestContainer.containerItems();
     if (items.length === 0) {
         log(bot, `The chest is empty.`);
@@ -1107,7 +1306,12 @@ export async function viewChest(bot) {
         }
     }
     await chestContainer.close();
+    chestContainer = null;
     return true;
+    } finally {
+        if (chestContainer) await chestContainer.close().catch(() => {});
+        await releaseResourceLease(chestLease);
+    }
 }
 
 export async function consume(bot, itemName="") {
@@ -1240,511 +1444,6 @@ export async function giveToPlayer(bot, itemType, username, num=1) {
 }
 const GIVE_WAIT_MS = 10000;
 
-export async function goToGoal(bot, goal) {
-    /**
-     * Navigate to the given goal. Use doors and attempt minimally destructive movements.
-     * @param {MinecraftBot} bot, reference to the minecraft bot.
-     * @param {pf.goals.Goal} goal, the goal to navigate to.
-     **/
-
-    const nonDestructiveMovements = makeMovements(bot);
-    const dontBreakBlocks = ['glass', 'glass_pane'];
-    for (let block of dontBreakBlocks) {
-        nonDestructiveMovements.blocksCantBreak.add(mc.getBlockId(block));
-    }
-    nonDestructiveMovements.placeCost = 2;
-    nonDestructiveMovements.digCost = 10;
-
-    const destructiveMovements = makeMovements(bot);
-
-    let final_movements = destructiveMovements;
-
-    const pathfind_timeout = 1000;
-    if (await bot.pathfinder.getPathTo(nonDestructiveMovements, goal, pathfind_timeout).status === 'success') {
-        final_movements = nonDestructiveMovements;
-        log(bot, `Found non-destructive path.`);
-    }
-    else if (await bot.pathfinder.getPathTo(destructiveMovements, goal, pathfind_timeout).status === 'success') {
-        log(bot, `Found destructive path.`);
-    }
-    else {
-        log(bot, `Path not found, but attempting to navigate anyway using destructive movements.`);
-    }
-
-    const doorCheckInterval = startDoorInterval(bot);
-
-    bot.pathfinder.setMovements(final_movements);
-    try {
-        await bot.pathfinder.goto(goal);
-        clearInterval(doorCheckInterval);
-        return true;
-    } catch (err) {
-        clearInterval(doorCheckInterval);
-        // we need to catch so we can clean up the door check interval, then rethrow the error
-        throw err;
-    }
-}
-
-let _doorInterval = null;
-function startDoorInterval(bot) {
-    /**
-     * Start helper interval that opens nearby doors if the bot is stuck.
-     * @param {MinecraftBot} bot, reference to the minecraft bot.
-     * @returns {number} the interval id.
-     **/
-    if (_doorInterval) {
-        clearInterval(_doorInterval);
-    }
-    let prev_pos = bot.entity.position.clone();
-    let prev_check = Date.now();
-    let stuck_time = 0;
-
-
-    const doorCheckInterval = setInterval(() => {
-        const now = Date.now();
-        if (bot.entity.position.distanceTo(prev_pos) >= 0.1) {
-            stuck_time = 0;
-        } else {
-            stuck_time += now - prev_check;
-        }
-        
-        if (stuck_time > 1200) {
-            // shuffle positions so we're not always opening the same door
-            const positions = [
-                bot.entity.position.clone(),
-                bot.entity.position.offset(0, 0, 1),
-                bot.entity.position.offset(0, 0, -1), 
-                bot.entity.position.offset(1, 0, 0),
-                bot.entity.position.offset(-1, 0, 0),
-            ]
-            let elevated_positions = positions.map(position => position.offset(0, 1, 0));
-            positions.push(...elevated_positions);
-            positions.push(bot.entity.position.offset(0, 2, 0)); // above head
-            positions.push(bot.entity.position.offset(0, -1, 0)); // below feet
-            
-            let currentIndex = positions.length;
-            while (currentIndex != 0) {
-                let randomIndex = Math.floor(Math.random() * currentIndex);
-                currentIndex--;
-                [positions[currentIndex], positions[randomIndex]] = [
-                positions[randomIndex], positions[currentIndex]];
-            }
-            
-            for (let position of positions) {
-                let block = bot.blockAt(position);
-                if (block && block.name &&
-                    !block.name.includes('iron') &&
-                    (block.name.includes('door') ||
-                     block.name.includes('fence_gate') ||
-                     block.name.includes('trapdoor'))) 
-                {
-                    bot.activateBlock(block);
-                    break;
-                }
-            }
-            stuck_time = 0;
-        }
-        prev_pos = bot.entity.position.clone();
-        prev_check = now;
-    }, 200);
-    _doorInterval = doorCheckInterval;
-    return doorCheckInterval;
-}
-
-export async function goToPosition(bot, x, y, z, min_distance=2) {
-    /**
-     * Navigate to the given position.
-     * @param {MinecraftBot} bot, reference to the minecraft bot.
-     * @param {number} x, the x coordinate to navigate to. If null, the bot's current x coordinate will be used.
-     * @param {number} y, the y coordinate to navigate to. If null, the bot's current y coordinate will be used.
-     * @param {number} z, the z coordinate to navigate to. If null, the bot's current z coordinate will be used.
-     * @param {number} distance, the distance to keep from the position. Defaults to 2.
-     * @returns {Promise<boolean>} true if the position was reached, false otherwise.
-     * @example
-     * let position = world.world.getNearestBlock(bot, "oak_log", 64).position;
-     * await skills.goToPosition(bot, position.x, position.y, position.x + 20);
-     **/
-    if (x == null || y == null || z == null) {
-        log(bot, `Missing coordinates, given x:${x} y:${y} z:${z}`);
-        return false;
-    }
-    if (bot.modes.isOn('cheat')) {
-        bot.chat('/tp @s ' + x + ' ' + y + ' ' + z);
-        log(bot, `Teleported to ${x}, ${y}, ${z}.`);
-        return true;
-    }
-    
-    const checkDigProgress = () => {
-        if (bot.targetDigBlock) {
-            const targetBlock = bot.targetDigBlock;
-            const itemId = bot.heldItem ? bot.heldItem.type : null;
-            if (!targetBlock.canHarvest(itemId)) {
-                log(bot, `Pathfinding stopped: Cannot break ${targetBlock.name} with current tools.`);
-                bot.pathfinder.stop();
-                bot.stopDigging();
-            }
-        }
-    };
-    
-    const progressInterval = setInterval(checkDigProgress, 1000);
-    
-    try {
-        await goToGoal(bot, new pf.goals.GoalNear(x, y, z, min_distance));
-        clearInterval(progressInterval);
-        const distance = bot.entity.position.distanceTo(new Vec3(x, y, z));
-        if (distance <= min_distance+1) {
-            log(bot, `You have reached at ${x}, ${y}, ${z}.`);
-            return true;
-        }
-        else {
-            log(bot, `Unable to reach ${x}, ${y}, ${z}, you are ${Math.round(distance)} blocks away.`);
-            return false;
-        }
-    } catch (err) {
-        log(bot, `Pathfinding stopped: ${err.message}.`);
-        clearInterval(progressInterval);
-        return false;
-    }
-}
-
-export async function goToNearestBlock(bot, blockType,  min_distance=2, range=64) {
-    /**
-     * Navigate to the nearest block of the given type.
-     * @param {MinecraftBot} bot, reference to the minecraft bot.
-     * @param {string} blockType, the type of block to navigate to.
-     * @param {number} min_distance, the distance to keep from the block. Defaults to 2.
-     * @param {number} range, the range to look for the block. Defaults to 64.
-     * @returns {Promise<boolean>} true if the block was reached, false otherwise.
-     * @example
-     * await skills.goToNearestBlock(bot, "oak_log", 64, 2);
-     * **/
-    const MAX_RANGE = 512;
-    if (range > MAX_RANGE) {
-        log(bot, `Maximum search range capped at ${MAX_RANGE}. `);
-        range = MAX_RANGE;
-    }
-    let block = null;
-    if (blockType === 'water' || blockType === 'lava') {
-        let blocks = world.getNearestBlocksWhere(bot, block => block.name === blockType && block.metadata === 0, range, 1);
-        if (blocks.length === 0) {
-            log(bot, `Could not find any source ${blockType} in ${range} blocks, looking for uncollectable flowing instead...`);
-            blocks = world.getNearestBlocksWhere(bot, block => block.name === blockType, range, 1);
-        }
-        block = blocks[0];
-    }
-    else {
-        block = world.getNearestBlock(bot, blockType, range);
-    }
-    if (!block) {
-        log(bot, `Could not find any ${blockType} in ${range} blocks.`);
-        return false;
-    }
-    log(bot, `Found ${blockType} at ${block.position}. Navigating...`);
-    await goToPosition(bot, block.position.x, block.position.y, block.position.z, min_distance);
-    return true;
-}
-
-export async function goToNearestEntity(bot, entityType, min_distance=2, range=64) {
-    /**
-     * Navigate to the nearest entity of the given type.
-     * @param {MinecraftBot} bot, reference to the minecraft bot.
-     * @param {string} entityType, the type of entity to navigate to.
-     * @param {number} min_distance, the distance to keep from the entity. Defaults to 2.
-     * @param {number} range, the range to look for the entity. Defaults to 64.
-     * @returns {Promise<boolean>} true if the entity was reached, false otherwise.
-     **/
-    let entity = world.getNearestEntityWhere(bot, entity => entity.name === entityType, range);
-    if (!entity) {
-        log(bot, `Could not find any ${entityType} in ${range} blocks.`);
-        return false;
-    }
-    let distance = bot.entity.position.distanceTo(entity.position);
-    log(bot, `Found ${entityType} ${distance} blocks away.`);
-    await goToPosition(bot, entity.position.x, entity.position.y, entity.position.z, min_distance);
-    return true;
-}
-
-export async function goToPlayer(bot, username, distance=3) {
-    /**
-     * Navigate to the given player.
-     * @param {MinecraftBot} bot, reference to the minecraft bot.
-     * @param {string} username, the username of the player to navigate to.
-     * @param {number} distance, the goal distance to the player.
-     * @returns {Promise<boolean>} true if the player was found, false otherwise.
-     * @example
-     * await skills.goToPlayer(bot, "player");
-     **/
-    if (bot.username === username) {
-        log(bot, `You are already at ${username}.`);
-        return true;
-    }
-    if (bot.modes.isOn('cheat')) {
-        bot.chat('/tp @s ' + username);
-        log(bot, `Teleported to ${username}.`);
-        return true;
-    }
-
-    bot.modes.pause('self_defense');
-    bot.modes.pause('cowardice');
-    let player = bot.players[username]?.entity // no entry while that player is offline or reconnecting
-    if (!player) {
-        log(bot, `Could not find ${username}.`);
-        return false;
-    }
-
-    distance = Math.max(distance, 0.5);
-    const goal = new pf.goals.GoalFollow(player, distance);
-
-    await goToGoal(bot, goal, true);
-
-    log(bot, `You have reached ${username}.`);
-}
-
-
-export async function followPlayer(bot, username, distance=4) {
-    /**
-     * Follow the given player endlessly. Will not return until the code is manually stopped.
-     * @param {MinecraftBot} bot, reference to the minecraft bot.
-     * @param {string} username, the username of the player to follow.
-     * @returns {Promise<boolean>} true if the player was found, false otherwise.
-     * @example
-     * await skills.followPlayer(bot, "player");
-     **/
-    let player = bot.players[username]?.entity // no entry while that player is offline or reconnecting
-    if (!player)
-        return false;
-
-    const move = makeMovements(bot);
-    move.digCost = 10;
-    bot.pathfinder.setMovements(move);
-    let doorCheckInterval = startDoorInterval(bot);
-
-    bot.pathfinder.setGoal(new pf.goals.GoalFollow(player, distance), true);
-    log(bot, `You are now actively following player ${username}.`);
-
-
-    while (!bot.interrupt_code) {
-        await new Promise(resolve => setTimeout(resolve, 500));
-        // in cheat mode, if the distance is too far, teleport to the player
-        const distance_from_player = bot.entity.position.distanceTo(player.position);
-
-        const teleport_distance = 100;
-        const ignore_modes_distance = 30; 
-        const nearby_distance = distance + 2;
-
-        if (distance_from_player > teleport_distance && bot.modes.isOn('cheat')) {
-            // teleport with cheat mode
-            await goToPlayer(bot, username);
-        }
-        else if (distance_from_player > ignore_modes_distance) {
-            // these modes slow down the bot, and we want to catch up
-            bot.modes.pause('item_collecting');
-            bot.modes.pause('hunting');
-            bot.modes.pause('torch_placing');
-        }
-        else if (distance_from_player <= ignore_modes_distance) {
-            bot.modes.unpause('item_collecting');
-            bot.modes.unpause('hunting');
-            bot.modes.unpause('torch_placing');
-        }
-
-        if (distance_from_player <= nearby_distance) {
-            clearInterval(doorCheckInterval);
-            doorCheckInterval = null;
-            bot.modes.pause('unstuck');
-            bot.modes.pause('elbow_room');
-        }
-        else {
-            if (!doorCheckInterval) {
-                doorCheckInterval = startDoorInterval(bot);
-            }
-            bot.modes.unpause('unstuck');
-            bot.modes.unpause('elbow_room');
-        }
-    }
-    clearInterval(doorCheckInterval);
-    return true;
-}
-
-
-export async function moveAway(bot, distance) {
-    /**
-     * Move away from current position in any direction.
-     * @param {MinecraftBot} bot, reference to the minecraft bot.
-     * @param {number} distance, the distance to move away.
-     * @returns {Promise<boolean>} true if the bot moved away, false otherwise.
-     * @example
-     * await skills.moveAway(bot, 8);
-     **/
-    const pos = bot.entity.position;
-    let goal = new pf.goals.GoalNear(pos.x, pos.y, pos.z, distance);
-    let inverted_goal = new pf.goals.GoalInvert(goal);
-    bot.pathfinder.setMovements(makeMovements(bot));
-
-    if (bot.modes.isOn('cheat')) {
-        const move = makeMovements(bot);
-        const path = await bot.pathfinder.getPathTo(move, inverted_goal, 10000);
-        let last_move = path.path[path.path.length-1];
-        if (last_move) {
-            let x = Math.floor(last_move.x);
-            let y = Math.floor(last_move.y);
-            let z = Math.floor(last_move.z);
-            bot.chat('/tp @s ' + x + ' ' + y + ' ' + z);
-            return true;
-        }
-    }
-
-    await goToGoal(bot, inverted_goal);
-    let new_pos = bot.entity.position;
-    log(bot, `Moved away from ${pos.floored()} to ${new_pos.floored()}.`);
-    return true;
-}
-
-export async function moveAwayFromEntity(bot, entity, distance=16) {
-    /**
-     * Move away from the given entity.
-     * @param {MinecraftBot} bot, reference to the minecraft bot.
-     * @param {Entity} entity, the entity to move away from.
-     * @param {number} distance, the distance to move away.
-     * @returns {Promise<boolean>} true if the bot moved away, false otherwise.
-     **/
-    let goal = new pf.goals.GoalFollow(entity, distance);
-    let inverted_goal = new pf.goals.GoalInvert(goal);
-    bot.pathfinder.setMovements(makeMovements(bot));
-    await bot.pathfinder.goto(inverted_goal);
-    return true;
-}
-
-export async function avoidEnemies(bot, distance=16) {
-    /**
-     * Move a given distance away from all nearby enemy mobs.
-     * @param {MinecraftBot} bot, reference to the minecraft bot.
-     * @param {number} distance, the distance to move away.
-     * @returns {Promise<boolean>} true if the bot moved away, false otherwise.
-     * @example
-     * await skills.avoidEnemies(bot, 8);
-     **/
-    bot.modes.pause('self_preservation'); // prevents damage-on-low-health from interrupting the bot
-    let enemy = world.getNearestEntityWhere(bot, entity => mc.isHostile(entity), distance);
-    while (enemy) {
-        const follow = new pf.goals.GoalFollow(enemy, distance+1); // move a little further away
-        const inverted_goal = new pf.goals.GoalInvert(follow);
-        bot.pathfinder.setMovements(makeMovements(bot));
-        bot.pathfinder.setGoal(inverted_goal, true);
-        await new Promise(resolve => setTimeout(resolve, 500));
-        enemy = world.getNearestEntityWhere(bot, entity => mc.isHostile(entity), distance);
-        if (bot.interrupt_code) {
-            break;
-        }
-        if (enemy && bot.entity.position.distanceTo(enemy.position) < 3) {
-            await attackEntity(bot, enemy, false);
-        }
-    }
-    bot.pathfinder.stop();
-    log(bot, `Moved ${distance} away from enemies.`);
-    return true;
-}
-
-export async function stay(bot, seconds=30) {
-    /**
-     * Stay in the current position until interrupted. Disables all modes.
-     * @param {MinecraftBot} bot, reference to the minecraft bot.
-     * @param {number} seconds, the number of seconds to stay. Defaults to 30. -1 for indefinite.
-     * @returns {Promise<boolean>} true if the bot stayed, false otherwise.
-     * @example
-     * await skills.stay(bot);
-     **/
-    bot.modes.pause('self_preservation');
-    bot.modes.pause('unstuck');
-    bot.modes.pause('cowardice');
-    bot.modes.pause('self_defense');
-    bot.modes.pause('hunting');
-    bot.modes.pause('torch_placing');
-    bot.modes.pause('item_collecting');
-    let start = Date.now();
-    while (!bot.interrupt_code && (seconds === -1 || Date.now() - start < seconds*1000)) {
-        await new Promise(resolve => setTimeout(resolve, 500));
-    }
-    log(bot, `Stayed for ${(Date.now() - start)/1000} seconds.`);
-    return true;
-}
-
-export async function useDoor(bot, door_pos=null) {
-    /**
-     * Use the door at the given position.
-     * @param {MinecraftBot} bot, reference to the minecraft bot.
-     * @param {Vec3} door_pos, the position of the door to use. If null, the nearest door will be used.
-     * @returns {Promise<boolean>} true if the door was used, false otherwise.
-     * @example
-     * let door = world.getNearestBlock(bot, "oak_door", 16).position;
-     * await skills.useDoor(bot, door);
-     **/
-    if (!door_pos) {
-        for (let door_type of ['oak_door', 'spruce_door', 'birch_door', 'jungle_door', 'acacia_door', 'dark_oak_door',
-                               'mangrove_door', 'cherry_door', 'bamboo_door', 'crimson_door', 'warped_door']) {
-            door_pos = world.getNearestBlock(bot, door_type, 16).position;
-            if (door_pos) break;
-        }
-    } else {
-        door_pos = Vec3(door_pos.x, door_pos.y, door_pos.z);
-    }
-    if (!door_pos) {
-        log(bot, `Could not find a door to use.`);
-        return false;
-    }
-
-    bot.pathfinder.setGoal(new pf.goals.GoalNear(door_pos.x, door_pos.y, door_pos.z, 1));
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-    while (bot.pathfinder.isMoving()) {
-        await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-    
-    let door_block = bot.blockAt(door_pos);
-    await bot.lookAt(door_pos);
-    if (!door_block._properties.open)
-        await bot.activateBlock(door_block);
-    
-    bot.setControlState("forward", true);
-    await new Promise((resolve) => setTimeout(resolve, 600));
-    bot.setControlState("forward", false);
-    await bot.activateBlock(door_block);
-
-    log(bot, `Used door at ${door_pos}.`);
-    return true;
-}
-
-export async function goToBed(bot) {
-    /**
-     * Sleep in the nearest bed.
-     * @param {MinecraftBot} bot, reference to the minecraft bot.
-     * @returns {Promise<boolean>} true if the bed was found, false otherwise.
-     * @example
-     * await skills.goToBed(bot);
-     **/
-    const beds = bot.findBlocks({
-        matching: (block) => {
-            return block.name.includes('bed');
-        },
-        maxDistance: 32,
-        count: 1
-    });
-    if (beds.length === 0) {
-        log(bot, `Could not find a bed to sleep in.`);
-        return false;
-    }
-    let loc = beds[0];
-    await goToPosition(bot, loc.x, loc.y, loc.z);
-    const bed = bot.blockAt(loc);
-    await bot.sleep(bed);
-    log(bot, `You are in bed.`);
-    bot.modes.pause('unstuck');
-    while (bot.isSleeping) {
-        await new Promise(resolve => setTimeout(resolve, 500));
-    }
-    log(bot, `You have woken up.`);
-    return true;
-}
-
 export async function tillAndSow(bot, x, y, z, seedType=null) {
     /**
      * Till the ground at the given position and plant the given seed type.
@@ -1762,6 +1461,20 @@ export async function tillAndSow(bot, x, y, z, seedType=null) {
     let block = bot.blockAt(pos);
     log(bot, `Planting ${seedType} at x:${x.toFixed(1)}, y:${y.toFixed(1)}, z:${z.toFixed(1)}.`);
 
+    if (block.name !== 'grass_block' && block.name !== 'dirt' && block.name !== 'farmland') {
+        log(bot, `Cannot till ${block.name}, must be grass_block or dirt.`);
+        return false;
+    }
+    const tillLease = await reserveResource(bot, 'farmland', block, {
+        kind: 'work', ttlMs: 30_000, radius: 0.5
+    });
+    if (!tillLease.granted) {
+        log(bot, `Farmland at ${block.position} is reserved by another agent.`);
+        return false;
+    }
+
+    try {
+
     if (bot.modes.isOn('cheat')) {
         let to_remove = ['_seed', '_seeds'];
         for (let remove of to_remove) {
@@ -1769,15 +1482,11 @@ export async function tillAndSow(bot, x, y, z, seedType=null) {
                 seedType = seedType.replace(remove, '');
             }
         }
-        placeBlock(bot, 'farmland', x, y, z);
-        placeBlock(bot, seedType, x, y+1, z);
+        await placeBlock(bot, 'farmland', x, y, z);
+        if (seedType) await placeBlock(bot, seedType, x, y+1, z);
         return true;
     }
 
-    if (block.name !== 'grass_block' && block.name !== 'dirt' && block.name !== 'farmland') {
-        log(bot, `Cannot till ${block.name}, must be grass_block or dirt.`);
-        return false;
-    }
     let above = bot.blockAt(new Vec3(x, y+1, z));
     if (above.name !== 'air') {
         if (block.name === 'farmland') {
@@ -1820,6 +1529,9 @@ export async function tillAndSow(bot, x, y, z, seedType=null) {
         log(bot, `Planted ${seedType} at x:${x.toFixed(1)}, y:${y.toFixed(1)}, z:${z.toFixed(1)}.`);
     }
     return true;
+    } finally {
+        await releaseResourceLease(tillLease);
+    }
 }
 
 export async function activateNearestBlock(bot, type) {
@@ -1836,14 +1548,26 @@ export async function activateNearestBlock(bot, type) {
         log(bot, `Could not find any ${type} to activate.`);
         return false;
     }
+    const blockLease = await reserveResource(bot, type, block, {
+        kind: 'work', ttlMs: 30_000, radius: 1
+    });
+    if (!blockLease.granted) {
+        log(bot, `${type} at ${block.position} is reserved by another agent.`);
+        return false;
+    }
+    try {
     if (bot.entity.position.distanceTo(block.position) > 4.5) {
         let pos = block.position;
         bot.pathfinder.setMovements(makeMovements(bot));
-        await goToGoal(bot, new pf.goals.GoalNear(pos.x, pos.y, pos.z, 4));
+        const reached = await goToPosition(bot, pos.x, pos.y, pos.z, 4);
+        if (!reached || bot.interrupt_code) return false;
     }
     await bot.activateBlock(block);
     log(bot, `Activated ${type} at x:${block.position.x.toFixed(1)}, y:${block.position.y.toFixed(1)}, z:${block.position.z.toFixed(1)}.`);
     return true;
+    } finally {
+        await releaseResourceLease(blockLease);
+    }
 }
 
 /**
@@ -1923,6 +1647,13 @@ export async function showVillagerTrades(bot, id) {
     if (!villagerEntity) {
         return false;
     }
+    const villagerLease = await reserveResource(bot, 'villager', villagerEntity, {
+        kind: 'work', ttlMs: 30_000, radius: 2
+    });
+    if (!villagerLease.granted) {
+        log(bot, `Villager ${id} is reserved by another agent.`);
+        return false;
+    }
     
     try {
         const villager = await bot.openVillager(villagerEntity);
@@ -1946,6 +1677,8 @@ export async function showVillagerTrades(bot, id) {
         log(bot, 'Failed to open villager trading interface - they might be sleeping, a baby, or jobless');
         console.log('Villager trading error:', err.message);
         return false;
+    } finally {
+        await releaseResourceLease(villagerLease);
     }
 }
 
@@ -1962,6 +1695,13 @@ export async function showVillagerTrades(bot, id) {
 export async function tradeWithVillager(bot, id, index, count) {
     const villagerEntity = await findAndGoToVillager(bot, id);
     if (!villagerEntity) {
+        return false;
+    }
+    const villagerLease = await reserveResource(bot, 'villager', villagerEntity, {
+        kind: 'work', ttlMs: 120_000, radius: 2
+    });
+    if (!villagerLease.granted) {
+        log(bot, `Villager ${id} is reserved by another agent.`);
         return false;
     }
     
@@ -2025,6 +1765,8 @@ export async function tradeWithVillager(bot, id, index, count) {
         log(bot, 'Failed to open villager trading interface');
         console.log('Villager interface error:', err.message);
         return false;
+    } finally {
+        await releaseResourceLease(villagerLease);
     }
 }
 
@@ -2131,25 +1873,6 @@ export async function digDown(bot, distance = 10) {
     }
     log(bot, `Dug down ${distance} blocks.`);
     return true;
-}
-
-export async function goToSurface(bot) {
-    /**
-     * Navigate to the surface (highest non-air block at current x,z).
-     * @param {MinecraftBot} bot, reference to the minecraft bot.
-     * @returns {Promise<boolean>} true if the surface was reached, false otherwise.
-     **/
-    const pos = bot.entity.position;
-    for (let y = 360; y > -64; y--) { // probably not the best way to find the surface but it works
-        const block = bot.blockAt(new Vec3(pos.x, y, pos.z));
-        if (!block || block.name === 'air' || block.name === 'cave_air') {
-            continue;
-        }
-        await goToPosition(bot, block.position.x, block.position.y + 1, block.position.z, 0); // this will probably work most of the time but a custom mining and towering up implementation could be added if needed
-        log(bot, `Going to the surface at y=${y+1}.`);``
-        return true;
-    }
-    return false;
 }
 
 export async function useToolOn(bot, toolName, targetName) {

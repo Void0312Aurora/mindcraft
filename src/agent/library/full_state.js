@@ -5,9 +5,12 @@ import {
     getInventoryCounts,
     getNearbyEntityTypes,
     getBlockAtPosition,
-    getFirstBlockAboveHead
+    getFirstBlockAboveHead,
+    getCaveContext
 } from "./world.js";
 import convoManager from '../conversation.js';
+import { partitionNearbyPlayers } from './nearby.js';
+import { navigationSnapshot } from './navigation.js';
 
 export function getFullState(agent) {
     const bot = agent.bot;
@@ -31,9 +34,11 @@ export function getFullState(agent) {
     const legs = getBlockAtPosition(bot, 0, 0, 0).name;
     const head = getBlockAtPosition(bot, 0, 1, 0).name;
 
-    let players = getNearbyPlayerNames(bot);
-    let bots = convoManager.getInGameAgents().filter(b => b !== agent.name);
-    players = players.filter(p => !bots.includes(p));
+    const perception = partitionNearbyPlayers(
+        getNearbyPlayerNames(bot),
+        agent.name,
+        convoManager.getInGameAgents(),
+    );
 
     const helmet = bot.inventory.slots[5];
     const chestplate = bot.inventory.slots[6];
@@ -77,11 +82,13 @@ export function getFullState(agent) {
             kind: activity.kind,
             isIdle: agent.isIdle()
         },
+        navigation: navigationSnapshot(bot),
         surroundings: {
             below,
             legs,
             head,
-            firstBlockAboveHead: getFirstBlockAboveHead(bot, null, 32)
+            firstBlockAboveHead: getFirstBlockAboveHead(bot, null, 32),
+            cave: getCaveContext(bot)
         },
         inventory: {
             counts: getInventoryCounts(bot),
@@ -96,9 +103,12 @@ export function getFullState(agent) {
             }
         },
         nearby: {
-            humanPlayers: players,
-            botPlayers: bots,
+            humanPlayers: perception.nearbyHumans,
+            botPlayers: perception.nearbyBots,
             entityTypes: getNearbyEntityTypes(bot).filter(t => t !== 'player' && t !== 'item'),
+        },
+        online: {
+            botPlayers: perception.onlineBots,
         },
         modes: {
             summary: bot.modes.getMiniDocs()

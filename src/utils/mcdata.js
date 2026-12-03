@@ -51,6 +51,20 @@ export const WOOL_COLORS = [
     'black'
 ]
 
+// Mineflayer reports most creatures as type "mob", which also includes
+// passive animals.  Keep the names that are unambiguously hostile here; a
+// server-specific entity can still opt into the explicit "hostile" type.
+const HOSTILE_MOBS = new Set([
+    'blaze', 'bogged', 'breeze', 'creeper', 'drowned', 'elder_guardian',
+    'endermite', 'evoker', 'ghast', 'guardian', 'hoglin', 'husk',
+    'illusioner', 'magma_cube', 'phantom', 'piglin_brute', 'pillager',
+    'ravager', 'shulker', 'silverfish', 'skeleton', 'slime', 'stray',
+    'vex', 'vindicator', 'warden', 'witch', 'wither', 'zoglin', 'zombie',
+    'zombie_villager', 'zombified_piglin',
+    // Neutral until provoked, but able to become an actual attacker.
+    'bee', 'enderman', 'piglin', 'polar_bear', 'wolf'
+]);
+
 
 export function initBot(username) {
     const options = {
@@ -140,7 +154,34 @@ export function isHuntable(mob) {
 
 export function isHostile(mob) {
     if (!mob || !mob.name) return false;
-    return  (mob.type === 'mob' || mob.type === 'hostile') && mob.name !== 'iron_golem' && mob.name !== 'snow_golem';
+    if (mob.name === 'iron_golem' || mob.name === 'snow_golem') return false;
+    if (mob.type === 'hostile') return true;
+    return mob.type === 'mob' && HOSTILE_MOBS.has(mob.name.toLowerCase());
+}
+
+// A hostile entity in the loaded world is not necessarily attacking the bot.
+// Modes use this narrower predicate so a mob that merely happens to be nearby
+// cannot interrupt a long navigation action.  A recent health drop or an
+// explicit target relation is enough at any distance within the mode's search
+// radius; without either signal the mob must be genuinely close before it is
+// treated as an immediate threat.
+export function isImmediateThreat(bot, mob, maxDistance = 16) {
+    if (!bot?.entity?.position || !mob?.position || !isHostile(mob)) return false;
+
+    const distance = bot.entity.position.distanceTo(mob.position);
+    if (!Number.isFinite(distance) || distance >= maxDistance) return false;
+
+    const botEntity = bot.entity;
+    const botId = botEntity.id;
+    const targeted = mob.target === botEntity ||
+        (botId != null && (mob.target?.id === botId || mob.targetId === botId));
+    if (targeted) return true;
+
+    const recentlyDamaged = Number.isFinite(bot.lastDamageTime) &&
+        Date.now() - bot.lastDamageTime < 3000;
+    if (recentlyDamaged) return true;
+
+    return distance <= 3.5;
 }
 
 // blocks that don't work with collectBlock, need to be manually collected

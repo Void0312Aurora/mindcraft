@@ -1,4 +1,5 @@
 import pf from 'mineflayer-pathfinder';
+import { Vec3 } from 'vec3';
 import * as mc from '../../utils/mcdata.js';
 
 
@@ -76,7 +77,17 @@ export function getSurroundingBlocks(bot) {
 }
 
 
-export function getEnclosure(bot) {
+function asPosition(position) {
+    if (position?.floored) return position.floored();
+    return new Vec3(Math.floor(position?.x ?? 0), Math.floor(position?.y ?? 0), Math.floor(position?.z ?? 0));
+}
+
+function offsetPosition(position, dx, dy, dz) {
+    if (position?.offset) return position.offset(dx, dy, dz);
+    return new Vec3(position.x + dx, position.y + dy, position.z + dz);
+}
+
+export function getEnclosureAt(bot, origin) {
     /**
      * Check which of the 8 blocks beside the bot's legs and head, and the block above its head, let a mob through.
      * @param {Bot} bot - The bot to check around.
@@ -85,7 +96,8 @@ export function getEnclosure(bot) {
      * let { enclosed, open } = world.getEnclosure(bot);
      **/
     const sides = { north: [0, -1], south: [0, 1], east: [1, 0], west: [-1, 0] };
-    const solid = (dx, dy, dz) => getBlockAtPosition(bot, dx, dy, dz).boundingBox === 'block';
+    const base = asPosition(origin);
+    const solid = (dx, dy, dz) => readKnownBlock(bot, offsetPosition(base, dx, dy, dz))?.boundingBox === 'block';
     const open = [];
     for (const [side, [dx, dz]] of Object.entries(sides)) {
         if (!solid(dx, 0, dz)) open.push(`${side} legs`);
@@ -93,6 +105,137 @@ export function getEnclosure(bot) {
     }
     const roof = solid(0, 2, 0);
     return { open, roof, enclosed: open.length === 0 && roof };
+}
+
+export function getEnclosure(bot) {
+    return getEnclosureAt(bot, bot.entity.position);
+}
+
+// A bot can be trapped after an explosion, a falling block, or a failed
+// placement even when it still has enough health to continue.  Treat a solid
+// feet/head cell or a fully enclosed local volume as a recovery signal.  This
+// is deliberately local: it does not claim that an underground tunnel is
+// unsafe while the bot is moving through it normally.
+export function isBuried(bot) {
+    const feet = getBlockAtPosition(bot, 0, 0, 0);
+    const head = getBlockAtPosition(bot, 0, 1, 0);
+    const solid = block => block?.boundingBox === 'block';
+    return solid(feet) || solid(head) || getEnclosure(bot).enclosed;
+}
+
+const CAVE_BIOMES = new Set(['dripstone_caves', 'lush_caves', 'deep_dark']);
+
+function readKnownBlock(bot, position) {
+    try {
+        return bot.blockAt(position, false) || null;
+    } catch {
+        return null;
+    }
+}
+
+function isNaturalRoof(block) {
+    if (!block || block.boundingBox !== 'block') return false;
+    // Leaves and wood can cover a surface without indicating an underground
+    // space. Treat them as transparent for this local risk check.
+    return !/(?:_leaves|_log|_wood|_stem|_hyphae)$/.test(block.name);
+}
+
+function scanRoof(bot, origin, { maxDistance = 12 } = {}) {
+    let unknown = false;
+    for (let distance = 2; distance <= maxDistance + 1; distance++) {
+        const block = readKnownBlock(bot, origin.offset(0, distance, 0));
+        if (!block) {
+            unknown = true;
+            break;
+        }
+        if (isNaturalRoof(block)) return { distance: distance - 1, unknown: false };
+    }
+    return { distance: null, unknown };
+}
+
+/**
+ * Classify the local terrain as a cave risk using only loaded block geometry.
+ * This is deliberately a confidence score rather than a binary claim: a
+ * biome name alone is insufficient, and unloaded chunks must remain unknown.
+ */
+function getBiomeNameAt(bot, position) {
+    if (!bot.world?.getBiome) return null;
+    const biomeId = bot.world.getBiome(position);
+    return mc.getAllBiomes()[biomeId]?.name || null;
+}
+
+export function getCaveContextAt(bot, originInput, { radius = 2, roofScan = 12 } = {}) {
+    const origin = asPosition(originInput);
+    let biome = null;
+    try {
+        biome = getBiomeNameAt(bot, origin);
+    } catch {
+        // Synthetic/offline bots and partially loaded chunks may not expose a biome.
+    }
+
+    const enclosure = getEnclosureAt(bot, origin);
+    const currentRoof = scanRoof(bot, origin, { maxDistance: roofScan });
+    let columns = 0;
+    let roofedColumns = 0;
+    let exposedColumns = 0;
+    let unknownColumns = 0;
+    for (let dx = -radius; dx <= radius; dx++) {
+        for (let dz = -radius; dz <= radius; dz++) {
+            const scan = scanRoof(bot, offsetPosition(origin, dx, 0, dz), { maxDistance: roofScan });
+            if (scan.unknown) {
+                unknownColumns++;
+                continue;
+            }
+            columns++;
+            if (scan.distance === null) exposedColumns++;
+            else roofedColumns++;
+        }
+    }
+
+    const reasons = [];
+    let score = 0;
+    if (CAVE_BIOMES.has(biome)) {
+        score += 0.35;
+        reasons.push(`cave biome: ${biome}`);
+    }
+    if (enclosure.enclosed) {
+        score += 0.45;
+        reasons.push('fully enclosed locally');
+    } else if (currentRoof.distance !== null && currentRoof.distance <= 6) {
+        score += 0.25;
+        reasons.push(`low local roof: ${currentRoof.distance} blocks`);
+    }
+    if (columns > 0 && roofedColumns / columns >= 0.6) {
+        score += 0.35;
+        reasons.push(`roofed columns: ${roofedColumns}/${columns}`);
+    } else if (columns > 0 && exposedColumns / columns >= 0.6) {
+        score -= 0.25;
+        reasons.push(`exposed columns: ${exposedColumns}/${columns}`);
+    }
+    if (currentRoof.distance === null && !currentRoof.unknown) {
+        score -= 0.25;
+        reasons.push('open sky above current column');
+    }
+
+    const observed = columns + unknownColumns;
+    const confidence = observed === 0 ? 0 : columns / observed;
+    const risk = Math.max(0, Math.min(1, score));
+    return {
+        biome,
+        risk: Number(risk.toFixed(2)),
+        confidence: Number(confidence.toFixed(2)),
+        likelyCave: confidence >= 0.5 && risk >= 0.55,
+        roofDistance: currentRoof.distance,
+        enclosed: enclosure.enclosed,
+        roofedColumns,
+        exposedColumns,
+        unknownColumns,
+        reasons,
+    };
+}
+
+export function getCaveContext(bot, { radius = 2, roofScan = 12 } = {}) {
+    return getCaveContextAt(bot, bot.entity.position, { radius, roofScan });
 }
 
 
