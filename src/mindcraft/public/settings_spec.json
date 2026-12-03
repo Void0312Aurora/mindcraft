@@ -56,6 +56,11 @@
         "description": "The language to automatically translate to and from using google translate",
         "default": "en"
     },
+    "response_language": {
+        "type": "string",
+        "description": "Native model output language, e.g. zh-CN. Empty keeps the profile preference. Does not call a translation service.",
+        "default": ""
+    },
     "allow_vision": {
         "type": "boolean",
         "description": "Whether to allow vision capabilities",
