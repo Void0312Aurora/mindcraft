@@ -1,0 +1,16 @@
+import assert from 'node:assert/strict';
+import { SurfaceNetwork } from '../../src/mct/adapters/minecraft/surface-network.js';
+const network = new SurfaceNetwork({ nativeResolution: 4 });
+const samples = [];
+for (let x = 0; x >= -48; x -= 4) for (let z = 0; z <= 32; z += 4) samples.push({ x, z, surfaceY: x < -20 && z >= 12 && z <= 20 ? 140 : 100 + (x / -12), surface: x < -20 ? 'stone' : 'grass', standable: true, headClear: true, hazards: [] });
+network.ingest(samples);
+const query = network.query({ bbox: { minX: -32, maxX: 0, minZ: 0, maxZ: 32 }, resolution: 4, maxCells: 256 });
+assert.ok(query.cells.length > 30);
+assert.ok(query.cells.every(cell => cell.x >= -32 && cell.x <= 0));
+assert.ok(query.edges.length > 0);
+assert.ok(query.edges.some(edge => Number.isFinite(edge.slope)));
+const ridge = query.cells.filter(cell => cell.x < -20 && cell.z >= 12 && cell.z <= 20);
+assert.ok(ridge.length > 0 && ridge.some(cell => cell.y === 140), 'intermediate surface cells retained');
+const other = network.query({ bbox: { minX: -48, maxX: -40, minZ: 0, maxZ: 8 }, resolution: 4, maxCells: 256 });
+assert.ok(other.cells.every(cell => cell.x >= -48 && cell.x <= -40 && cell.z <= 8));
+console.log(JSON.stringify({ ok: true, cells: query.cells.length, edges: query.edges.length, ridgeCells: ridge.length, isolatedCells: other.cells.length }));

@@ -75,5 +75,22 @@ await check('executeCommand returns the same usage error', async () => {
     assert.match(out, /^Command !groupMessage was given 0 args, but requires 1 args\. Use: !groupMessage\("message"\)/);
 });
 
+await check('optional navigation and stop arguments preserve old calls and accept explicit decisions', async () => {
+    assert.deepEqual(parseCommandMessage('!goToCoordinates(-800, 0, 32, 12, "area", "walk")').args, [-800, 0, 32, 12, 'area', 'walk']);
+    assert.deepEqual(parseCommandMessage('!goToCoordinates(-800, 0, 32, 12, "area")').args, [-800, 0, 32, 12, 'area']);
+    assert.deepEqual(parseCommandMessage('!stop').args, []);
+    assert.deepEqual(parseCommandMessage('!stop("cliff ahead", "inspect bypass")').args, ['cliff ahead', 'inspect bypass']);
+    assert.deepEqual(parseCommandMessage('!goToSurface("dig")').args, ['dig']);
+    assert.match(parseCommandMessage('!goToCoordinates(1, 2, 3, 4, "area", "walk", "extra")'), /requires 4-6 args/);
+    const { getCommand } = await imp('src/agent/commands/index.js');
+    const command = getCommand('!stop');
+    const perform = command.perform;
+    try {
+        command.perform = (_agent, ...args) => args;
+        assert.deepEqual(await executeCommand({}, '!stop("cliff ahead", "inspect bypass")'), ['cliff ahead', 'inspect bypass']);
+        assert.deepEqual(await executeCommand({}, '!stop'), []);
+    } finally { command.perform = perform; }
+});
+
 console.log(JSON.stringify({ ok: true, checks: results.length }));
 process.exit(0);

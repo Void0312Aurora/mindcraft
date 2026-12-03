@@ -27,19 +27,28 @@ function slow(reply, ms) {
   const p = Object.create(Prompter.prototype);
   Object.assign(p, {
     agent: { name: 'T', task: {} }, profile: { conversing: 'x' }, convo_examples: null, cooldown: 0, last_prompt_time: 0,
-    chat_model: { sendRequest: async messages => { await new Promise(r => setTimeout(r, messages.ms)); return messages.reply; } },
+    // promptConvo appends the live planning context by spreading the request
+    // array. Metadata attached to the array object itself would therefore be
+    // lost before it reaches the fake model. Keep the timing fixture in a
+    // message entry, just like real request data.
+    chat_model: { sendRequest: async messages => {
+      const meta = messages.find(message => message?.testMeta)?.testMeta || {};
+      await new Promise(r => setTimeout(r, meta.ms));
+      return meta.reply;
+    } },
     checkCooldown: async () => {}, replaceStrings: async s => s, _saveLog: async () => {},
   });
   return p;
 }
 const p = slow();
-const main = p.promptConvo(Object.assign([], { reply: '!collectBlocks("oak_log", 4)', ms: 120 }));
+const request = (reply, ms) => [{ role: 'user', content: 'fixture', testMeta: { reply, ms } }];
+const main = p.promptConvo(request('!collectBlocks("oak_log", 4)', 120));
 await new Promise(r => setTimeout(r, 20));
-const talk = p.promptConvo(Object.assign([], { reply: 'Still chopping.', ms: 30 }), { independent: true });
+const talk = p.promptConvo(request('Still chopping.', 30), { independent: true });
 assert.equal(await talk, 'Still chopping.', 'the talk-only call returns its reply');
 assert.equal(await main, '!collectBlocks("oak_log", 4)', 'the main call is not discarded by the talk-only call');
-const older = p.promptConvo(Object.assign([], { reply: 'old', ms: 80 }));
+const older = p.promptConvo(request('old', 80));
 await new Promise(r => setTimeout(r, 20));
-const newer = p.promptConvo(Object.assign([], { reply: 'new', ms: 10 }));
+const newer = p.promptConvo(request('new', 10));
 assert.equal(await newer, 'new'); assert.equal(await older, '', 'two main calls: the older is still discarded');
 console.log('talk-turn overlap: PASS');

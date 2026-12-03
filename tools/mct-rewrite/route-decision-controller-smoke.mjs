@@ -1,0 +1,22 @@
+import assert from 'node:assert/strict';
+import { TerrainAtlas } from '../../src/mct/adapters/minecraft/terrain-atlas.js';
+import { TerrainRouteDecisionController } from '../../src/mct/planning/route-decision-controller.js';
+
+const atlas = new TerrainAtlas({ cellSize: 4 });
+const samples = [];
+for (let x = 0; x >= -64; x -= 4) for (let z = -32; z <= 32; z += 4) samples.push({ x, z, surfaceY: z > 8 && z < 20 && x < -16 ? 130 : 100, surface: 'grass', hazards: [] });
+atlas.ingest(samples);
+const routePlan = atlas.planRoute({ start: { x: 0, y: 101, z: 0 }, target: { x: -64, y: 101, z: 0 }, corridorWidth: 24, sampleStep: 4 });
+let called = null;
+const bootstrap = { decide: async context => { called = context; return { choice: { kind: 'route_select', candidateId: context.candidates.at(-1).id, constraints: { maxSlope: 2 }, revision: context.revision } }; } };
+const controller = new TerrainRouteDecisionController({ bootstrap });
+const result = await controller.decide({ routePlan, goal: routePlan.target });
+assert.equal(result.ok, true);
+assert.ok(result.selected.waypoints.length > 0);
+assert.ok(called.candidates.length >= 3);
+assert.equal(result.selected.waypoints[0].x === undefined, false);
+const bad = new TerrainRouteDecisionController({ bootstrap: { decide: async () => ({ choice: { kind: 'route_select', target: { x: 1, y: 2, z: 3 } } }) } });
+const rejected = await bad.decide({ routePlan });
+assert.equal(rejected.ok, false);
+assert.equal(rejected.validation.code, 'RAW_COORDINATES_FORBIDDEN');
+console.log(JSON.stringify({ ok: true, candidateCount: called.candidates.length, selected: result.selected.candidateId, revision: result.revision }));

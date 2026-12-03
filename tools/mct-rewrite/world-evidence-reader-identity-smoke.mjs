@@ -1,0 +1,23 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { WorldEvidenceAdapter } from '../../src/mct/adapters/minecraft/world-evidence-adapter.js';
+import { EvidenceStore } from '../../src/mct/verification/evidence-store.js';
+import { validateId } from '../../src/mct/core/ids.js';
+const results=[];
+const create=(agentId='A')=>new WorldEvidenceAdapter({worldAdapter:{snapshot(){return [{id:'self:fixture',kind:'self_state',value:{position:{x:0,y:64,z:0},dimension:'overworld',health:20,food:20,inventory:[]},observedAt:1000,confidence:1,worldTick:20,complete:true}];}},runId:'run:identity',agentId,clock:()=>1000});
+const readers=[create('A'),create('B'),create('A')];
+const items=[];
+for(const reader of readers){const response=await reader.read({scope:'self',requirements:['health','dimension']});items.push(response.evidence[0]);assert.match(reader.readerId,/^world-reader:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);validateId(response.evidence[0].id);}
+assert.equal(new Set(items.map(item=>item.id)).size,3);
+new EvidenceStore().appendObservedMany(items);
+results.push({name:'different agents and same-agent reader rebuilds have legal globally namespaced IDs',ok:true});
+const next=await readers[0].read({scope:'self',requirements:['health','dimension']});assert.notEqual(next.evidence[0].id,items[0].id);assert.ok(next.evidence[0].id.startsWith(readers[0].readerId+':evidence:'));
+results.push({name:'one reader keeps its stable session namespace and monotonically distinct observation IDs',ok:true});
+const moduleUrl=new URL('../../src/mct/adapters/minecraft/world-evidence-adapter.js',import.meta.url).href;
+const script=`import {WorldEvidenceAdapter} from ${JSON.stringify(moduleUrl)};const reader=new WorldEvidenceAdapter({worldAdapter:{snapshot(){return[];}},runId:'run:identity',agentId:'A'});console.log(JSON.stringify({readerId:reader.readerId,id:(await reader.read({scope:'self',requirements:['health']})).evidence[0].id}));reader.close();`;
+const first=JSON.parse(execFileSync(process.execPath,['--input-type=module','-e',script],{encoding:'utf8',timeout:10000}));
+const second=JSON.parse(execFileSync(process.execPath,['--input-type=module','-e',script],{encoding:'utf8',timeout:10000}));
+assert.notEqual(first.readerId,second.readerId);assert.notEqual(first.id,second.id);validateId(first.id);validateId(second.id);
+results.push({name:'independent Node processes starting with the same run and agent never reuse counter-only evidence IDs',ok:true});
+for(const reader of readers)reader.close();
+console.log(JSON.stringify({ok:true,offline:true,realMinecraft:false,realLlmInvoked:false,checks:results.length,results}));

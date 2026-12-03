@@ -1,0 +1,92 @@
+import assert from 'node:assert/strict';
+import { GOAL_TOOLS, GOAL_COORDINATION_PROTOCOL, COORDINATION_COMMANDS, COORDINATION_QUERIES, coordinationInput, bodyTaskRef } from '../../src/mct/runtime/goal-tools.js';
+import { projectCoordination } from '../../src/mct/runtime/goal-context.js';
+import { normalizeGoalOptions, goalIdentity } from '../../src/mct/runtime/goal-options.js';
+import { ModelGateway } from '../../src/mct/adapters/model/model-gateway.js';
+import { UnifiedGoalController } from '../../src/mct/runtime/unified-goal-controller.js';
+import { createBootstrapFixture,newAuthority,portFor,query,succeed,worldFixture } from './coordination-fixture.mjs';
+const checks=[];const check=(name,work)=>{work();checks.push(name);};
+check('one registry exposes navigation resource body coordination and root request',()=>{for(const kind of ['query_sight','query_resources','query_collection','query_crafting','query_placement','observe','terrain_query','route_plan','route_edit','route_preview','navigate','swim','collect','dig','craft','place','wait','coordination','coordination_query','verify_goal','stop','report_blocked'])assert.equal(typeof GOAL_TOOLS[kind],'string');});
+check('coordination commands exclude host capabilities and direct evidence',()=>{for(const type of ['goal.open','goal.verify','action.admit','action.started','action.result','evidence.record','message.ack','task.start'])assert.ok(!COORDINATION_COMMANDS.includes(type));});
+check('only known command and query types pass',()=>{for(const type of COORDINATION_COMMANDS)assert.equal(coordinationInput({type,ref:{planId:'p',taskId:'t'},payload:{}},{runId:'r',goalId:'g'}).type,type);for(const type of COORDINATION_QUERIES)assert.equal(coordinationInput({type},{runId:'r',goalId:'g',query:true}).type,type);assert.throws(()=>coordinationInput({type:'evidence.record'},{runId:'r'}),{code:'COORDINATION_TOOL_NOT_ALLOWED'});});
+check('model cannot forge owner lease role or verifier fields',()=>{for(const field of ['owner','actor','actorId','lease','leaseId','fence','epoch','authority','verification','verified','evidence','evidenceIds','roles','identity','runtimeGeneration','capability'])assert.throws(()=>coordinationInput({type:'task.claim',payload:{[field]:'forged'}},{runId:'r'}),{code:'PROTECTED_COORDINATION_FIELD'});});
+check('nested protected fields and unknown envelope fields fail closed',()=>{assert.throws(()=>coordinationInput({type:'plan.create',payload:{tasks:[{owner:'B'}]}},{runId:'r'}),{code:'PROTECTED_COORDINATION_FIELD'});assert.throws(()=>coordinationInput({type:'task.claim',owner:'B'},{runId:'r'}),{code:'INVALID_COORDINATION_FIELD'});});
+check('host binds run and root references',()=>{assert.equal(coordinationInput({type:'task.claim',ref:{planId:'p',taskId:'t'}},{runId:'r',goalId:'g'}).ref.runId,'r');assert.throws(()=>coordinationInput({type:'task.claim',ref:{runId:'other'}},{runId:'r'}),{code:'RUN_MISMATCH'});assert.throws(()=>coordinationInput({type:'goal.get',ref:{goalId:'other'}},{runId:'r',goalId:'g',query:true}),{code:'GOAL_MISMATCH'});});
+check('body requires TaskRef and rejects model lease',()=>{assert.throws(()=>bodyTaskRef({kind:'collect',input:{}},'r'),{code:'TASK_REF_REQUIRED'});assert.throws(()=>bodyTaskRef({kind:'wait',taskRef:{planId:'p',taskId:'t'},lease:{fence:1}},'r'),{code:'PROTECTED_COORDINATION_FIELD'});assert.deepEqual(bodyTaskRef({kind:'collect',input:{planId:'p',taskId:'t',target:{x:1,y:2,z:3}}},'r'),{runId:'r',planId:'p',taskId:'t'});});
+check('typed task predicates retained without rewriting historical semantics',()=>{const predicate={type:'inventory',subject:'A',item:'oak_log',min:1,dimension:'overworld'};const state={tasks:[{id:'t',planId:'p',revision:7,specRevision:3,planRevision:2,status:'verified',verificationMode:'hold',acceptance:[predicate],preconditions:[predicate],holds:[predicate],dependencies:['before']}],plans:[]};const value=projectCoordination(state,{runId:'r'}).tasks[0];assert.deepEqual(value.acceptance,[predicate]);assert.equal(value.verificationMode,'hold');assert.deepEqual(value.taskRef,{runId:'r',planId:'p',taskId:'t'});assert.equal(value.revision,7);assert.equal(value.specRevision,3);assert.equal(value.planRevision,2);assert.deepEqual(value.holds,[predicate]);assert.deepEqual(value.dependencies,['before']);assert.equal(Object.hasOwn(value,'dependsOn'),false);});
+check('bounded task pages pin owned rows and expose pagination',()=>{const state={tasks:Array.from({length:5},(_,index)=>({id:'t'+index,planId:'p',revision:index+1})),plans:[]};const value=projectCoordination(state,{runId:'r',maxTaskRows:2,ownedLeases:[{taskRef:{runId:'r',planId:'p',taskId:'t4'}}]});assert.equal(value.tasks.length,3);assert.ok(value.tasks.some(item=>item.taskRef.taskId==='t4'&&item.revision===5));assert.equal(value.taskPage.nextOffset,2);assert.equal(value.taskPage.total,5);});
+check('options reject invalid budgets and no goal identity is invented',()=>{assert.throws(()=>normalizeGoalOptions({maxDecisions:0}));assert.throws(()=>normalizeGoalOptions({maxTotalTokens:NaN}));assert.throws(()=>normalizeGoalOptions({beliefDetail:'guess'}));assert.throws(()=>goalIdentity({objective:'missing root'}));assert.equal(goalIdentity({id:'g'}),'g');});
+let captured;const gateway=new ModelGateway({provider:{async generate(request){captured=request.context;return {output:JSON.stringify({intentId:request.context.intentId,choice:{kind:'stop',input:{reason:'fixture'}}}),usage:{totalTokens:1}};}}});
+const target={x:1,y:64,z:2},task={id:'t',planId:'p',revision:9,specRevision:4,planRevision:2,acceptance:[{type:'position',subject:'A',target,radius:1,dimension:'overworld'}]};
+await gateway.requestDecision({intentId:'i',revision:0,coordination:projectCoordination({tasks:[task],plans:[]},{runId:'r'})});
+assert.deepEqual(captured.coordination.tasks[0].acceptance[0].target,target,'default depth six preserves criteria target');checks.push('actual default gateway preserves task addresses versions and typed target');
+check('coordination protocol documents exactly exposed commands and typed registry fields without a strategy tree',()=>{
+ assert.deepEqual(Object.keys(GOAL_COORDINATION_PROTOCOL).sort(),['envelope','payloads','predicates','revisions','taskDefinition'].sort());
+ assert.equal(GOAL_COORDINATION_PROTOCOL.envelope.kind,'coordination');assert.deepEqual(Object.keys(GOAL_COORDINATION_PROTOCOL.payloads).sort(),[...COORDINATION_COMMANDS].sort());
+ assert.deepEqual(Object.keys(GOAL_COORDINATION_PROTOCOL.taskDefinition).sort(),['id','description','assignee','dependencies','acceptance','preconditions','holds','verificationMode'].sort());
+ assert.deepEqual(Object.keys(GOAL_COORDINATION_PROTOCOL.predicates).sort(),['common','inventory','position','health','food','block'].sort());
+ assert.match(GOAL_COORDINATION_PROTOCOL.payloads['message.send'],/id:string/);assert.match(GOAL_COORDINATION_PROTOCOL.payloads['message.send'],/recipientIds/);assert.match(GOAL_COORDINATION_PROTOCOL.predicates.block,/block:string/);
+});
+const protocolRunId='run:protocol-facts',authority=newAuthority({runId:protocolRunId,members:['A','B']});
+const root={id:'goal:protocol-facts',objective:'Offline protocol transport and API fact assertions only',participants:['A'],acceptance:[{type:'health',subject:'A',dimension:'overworld',min:1}],maxAgeMs:5000};authority.openGoal(root);
+const world=worldFixture({runId:protocolRunId}),original=world.snapshot.bind(world);world.snapshot=request=>original(request).map(row=>({...row,complete:true}));
+let providerContext;
+const {bootstrap,port}=createBootstrapFixture({runId:protocolRunId,coordinationAuthority:authority,worldAdapter:world,autoObserveWorld:false,modelProvider:{async generate(request){providerContext=structuredClone(request.context);return{output:JSON.stringify({intentId:request.context.intentId,choice:{kind:'stop',input:{reason:'Protocol observer test completed without planning or body action.'}}}),usage:{totalTokens:1}};}}});bootstrap.start();
+let protocolSequence=0;
+const protocolCommand=async(type,ref,payload={},expectedRevision,lease=null)=>{
+ const canonical=coordinationInput({type,ref,payload,expectedRevision},{runId:protocolRunId,goalId:root.id});
+ // Only this fake host boundary injects a lease returned by the real Authority;
+ // every tested model payload is the exact documented empty/typed payload.
+ if(lease)canonical.payload={...canonical.payload,leaseId:lease.id,fence:lease.fence};
+ return succeed(await port.command({...canonical,commandId:'protocol:'+ ++protocolSequence}));
+};
+try{
+ const controller=new UnifiedGoalController({bootstrap,goalId:root.id,maxDecisions:1,maxDurationMs:2000});
+ assert.equal(bootstrap.modelGateway.maxDepth,6);assert.equal((await controller.run(root.id)).status,'stopped');
+ assert.deepEqual(providerContext.coordinationProtocol,GOAL_COORDINATION_PROTOCOL,'Actual controller -> default depth-six ModelGateway must preserve every protocol key, value, array and payload string.');
+ assert.equal(JSON.stringify(providerContext.coordinationProtocol).includes('[clipped]'),false);assert.equal(authority.snapshot().plans.length,0,'API metadata is not an automatically generated plan');
+ checks.push('actual controller default gateway transmits complete API metadata unchanged with no hidden plan');
+ for(const [toolTimeoutMs,expectedMaximum]of [[20000,10000],[2000,2000]]){
+  const boundedController=new UnifiedGoalController({bootstrap,goalId:root.id,maxDecisions:1,maxDurationMs:2000,toolTimeoutMs});
+  assert.equal((await boundedController.run(root.id)).status,'stopped');
+  const nativeLimit=boundedController.tools.describeLimits().route_preview.timeoutMs;
+  assert.equal(nativeLimit.maximum,10000,'Real NavigationTools independently limits preview to 10000ms.');
+  const advertised=providerContext.contract.toolLimits.navigate.previewTimeoutMs;
+  assert.equal(providerContext.contract.limits.toolTimeoutMs,toolTimeoutMs,'The original outer budget stays unchanged.');
+  assert.deepEqual(advertised,{...nativeLimit,maximum:expectedMaximum},'Actual provider context retains native default/minimum/unit and advertises the tighter maximum only.');
+  assert.equal(advertised.maximum,expectedMaximum);assert.equal(authority.snapshot().plans.length,0);assert.equal(authority.snapshot().actions.length,0,'Metadata tests do not admit or execute a body action.');
+  checks.push(`actual provider context advertises navigate preview maximum ${expectedMaximum}ms for outer budget ${toolTimeoutMs}ms`);
+ }
+ const types=new Set(),execute=async(type,...args)=>{const value=await protocolCommand(type,...args);types.add(type);return value;};
+ const planRef={planId:'plan:protocol'},first={...planRef,taskId:'task:first'},second={...planRef,taskId:'task:second'};
+ const health={type:'health',subject:'A',dimension:'overworld',min:1};
+ const typed=[{type:'inventory',subject:'A',dimension:'overworld',item:'oak_log',min:1,max:10,maxDamage:0},{type:'position',subject:'A',dimension:'overworld',target:{x:0,y:64,z:0},radius:1},health,{type:'food',subject:'A',dimension:'overworld',min:1,max:20},{type:'block',subject:'A',dimension:'overworld',position:{x:0,y:63,z:0},block:'stone'}];
+ const taskDefinitions=[{id:first.taskId,description:'Model-scripted fixture first condition',assignee:'A',dependencies:[],acceptance:[health],preconditions:[health],holds:[health],verificationMode:'historical'},{id:second.taskId,description:'Model-scripted fixture dependent definition',assignee:'A',dependencies:[first.taskId],acceptance:typed,preconditions:[health],holds:[],verificationMode:'hold'}];
+ let plan=await execute('plan.create',planRef,{objective:'Explicit API payload conformance, no SDK calls',members:['A'],tasks:taskDefinitions},0);
+ assert.equal(plan.tasks[0].description,taskDefinitions[0].description);assert.deepEqual(plan.tasks[1].dependencies,[first.taskId]);
+ for(const field of ['acceptance','preconditions','holds'])assert.deepEqual(plan.tasks[1][field].map(({id,...criterion})=>criterion),taskDefinitions[1][field]);
+ checks.push('documented taskDefinition and all five typed predicates reach real normalization unchanged');
+ const revised=taskDefinitions.map(spec=>({...spec,description:spec.description+' revision'}));
+ plan=await execute('plan.revise',planRef,{tasks:revised,objective:'Revised API contract fixture',members:['A']},plan.revision);assert.equal(plan.revision,2);
+ plan=await execute('plan.commit',planRef,{accepted:true,note:'fixture explicit commitment'},plan.revision);
+ for(const ref of [first,second]){const task=await query(port,'task.get',{...ref,goalId:root.id});await execute('task.commit',ref,{accepted:true,note:'fixture',expectedPlanRevision:plan.revision},task.revision);}
+ const current=()=>query(port,'task.get',{...first,goalId:root.id});
+ let task=await current(),lease=await execute('task.claim',first,{expectedPlanRevision:plan.revision},task.revision);assert.equal(lease.ttlMs,30000);
+ lease=await execute('task.renew',first,{ttlMs:600000},undefined,lease);assert.equal(lease.ttlMs,600000);assert.equal(lease.version,2);
+ const rejected=coordinationInput({type:'task.renew',ref:first,payload:{ttlMs:600001}},{runId:protocolRunId,goalId:root.id});
+ const over=await port.command({...rejected,commandId:'protocol:over-ttl',payload:{...rejected.payload,leaseId:lease.id,fence:lease.fence}});assert.equal(over.ok,false);assert.equal(over.error.code,'INVALID_INPUT');
+ await execute('task.release',first,{},undefined,lease);task=await current();assert.equal(task.status,'ready');
+ lease=await execute('task.claim',first,{ttlMs:10000},task.revision);await execute('task.block',first,{reason:'explicit fixture block'},undefined,lease);task=await current();assert.equal(task.status,'blocked');
+ await execute('task.retry',first,{expectedPlanRevision:plan.revision},task.revision);task=await current();assert.equal(task.lease,null);assert.equal(task.status,'ready');
+ lease=await execute('task.claim',first,{ttlMs:10000},task.revision);await execute('task.fail',first,{reason:'explicit fixture failure'},undefined,lease);task=await current();assert.equal(task.status,'failed');
+ await execute('task.retry',first,{expectedPlanRevision:plan.revision},task.revision);task=await current();lease=await execute('task.claim',first,{ttlMs:10000},task.revision);
+ const verification=await execute('task.verify',first,{},undefined,lease);assert.equal(verification.result.verified,true);assert.equal((await current()).status,'verified');
+ await execute('task.cancel',second,{reason:'fixture cancellation'});assert.equal((await query(port,'task.get',{...second,goalId:root.id})).status,'cancelled');
+ const message=await execute('message.send',{}, {id:'message:protocol',recipientIds:['B'],content:'API fact only',taskRefs:[{runId:protocolRunId,...first}]});assert.equal(message.senderId,'A');assert.deepEqual(message.recipientIds,['B']);assert.equal((await query(portFor(authority,'B'),'message.inbox',{},{}))[0].id,message.id);
+ assert.deepEqual([...types].sort(),[...COORDINATION_COMMANDS].sort());checks.push('all thirteen documented model payloads execute real API including CAS TTL empty verify and messaging');
+ const scopeRef={planId:'plan:protocol-scope'};const scope=await protocolCommand('plan.create',scopeRef,{objective:'Root participant subset conformance',members:['A'],tasks:[]},0);
+ const invalid=coordinationInput({type:'plan.revise',ref:scopeRef,payload:{members:['A','B'],tasks:[]},expectedRevision:scope.revision},{runId:protocolRunId,goalId:root.id});
+ const before=await query(port,'plan.get',{...scopeRef,goalId:root.id}),scopeResult=await port.command({...invalid,commandId:'protocol:outside-root'});
+ assert.equal(scopeResult.ok,false,'A revision must preserve the same root participant constraint as plan.create.');assert.equal(scopeResult.error.code,'GOAL_PARTICIPANTS_MISMATCH');assert.deepEqual(await query(port,'plan.get',{...scopeRef,goalId:root.id}),before);checks.push('plan create and revise preserve the same root participant facts atomically');
+}finally{await bootstrap.stop();bootstrap.dispose();}
+console.log(JSON.stringify({ok:true,offline:true,realMinecraft:false,realLlmInvoked:false,checks:checks.length,scenarios:checks}));

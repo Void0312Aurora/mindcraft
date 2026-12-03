@@ -1,0 +1,11 @@
+import assert from 'node:assert/strict';
+import { validateRouteDecision, routeDecisionContext } from '../../src/mct/planning/route-decision.js';
+const graph = { revision: 7, candidates: [{ id: 'corridor:north', metrics: { maxSlope: 0.3 }, cost: 100, hazards: [] }] };
+const context = routeDecisionContext({ graph, revision: 7, maxQueryArea: 4096 });
+assert.equal(validateRouteDecision({ kind: 'route_select', candidateId: 'corridor:north', constraints: { maxSlope: 0.4 }, revision: 7 }, context).ok, true);
+assert.equal(validateRouteDecision({ kind: 'route_select', candidateId: 'corridor:north', target: { x: 1, y: 2, z: 3 } }, context).code, 'RAW_COORDINATES_FORBIDDEN');
+assert.equal(validateRouteDecision({ kind: 'route_select', candidateId: 'unknown' }, context).code, 'UNKNOWN_ROUTE_CANDIDATE');
+assert.equal(validateRouteDecision({ kind: 'route_select', candidateId: 'corridor:north', revision: 6 }, context).code, 'STALE_ROUTE_DECISION');
+assert.equal(validateRouteDecision({ kind: 'terrain_query', query: { bbox: { minX: 0, maxX: 32, minZ: 0, maxZ: 32 } }, revision: 7 }, context).ok, true);
+assert.equal(validateRouteDecision({ kind: 'terrain_query', query: { bbox: { minX: 0, maxX: 128, minZ: 0, maxZ: 128 } } }, context).code, 'TERRAIN_QUERY_TOO_LARGE');
+console.log(JSON.stringify({ ok: true, candidateCount: context.candidates.length, revision: context.revision }));

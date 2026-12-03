@@ -329,6 +329,20 @@ try {
         assert.equal((await state('MCT_A')).action, '', 'the chopping finished normally');
     });
 
+    await check('a body command survives the action-ending race in a talk-only turn', async () => {
+        send('MCT_C', { type: 'direct', to: 'MCT_A', text: 'go chop wood' });
+        await sleep(800);
+        assert.equal((await state('MCT_A')).action, 'action:moveAway', 'A is chopping before the race');
+        const t = Date.now();
+        send('MCT_C', { type: 'direct', to: 'MCT_A', text: 'finish before command' });
+        await sleep(1000);
+        assert.equal((await state('MCT_A')).action, 'action:moveAway', 'the next body action was started after the first ended');
+        assert.equal(events.filter(e => e.agent === 'MCT_A' && e.kind === 'decision.command_held' && e.at >= t).length, 0, 'an idle action was not incorrectly held');
+        send('MCT_A', { type: 'finishWork' });
+        await sleep(800);
+        assert.equal((await state('MCT_A')).action, '', 'the replacement action finished');
+    });
+
     // async run 04: a reply that queued on the lock while the holder was still
     // waiting on its model then waited out the action the holder started.
     await check('a reply queued before the action starts still answers during it', async () => {

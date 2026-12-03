@@ -1,0 +1,41 @@
+import assert from 'node:assert/strict';
+import { MctAgentRuntime } from '../../src/mct/runtime/mct-agent-runtime.js';
+import { WorldEvidenceAdapter } from '../../src/mct/adapters/minecraft/world-evidence-adapter.js';
+import { newAuthority, portFor, command, query, worldFixture, waitForIntent } from './coordination-fixture.mjs';
+
+let now = 10_000, executions = 0;
+const runId = 'run:integration', authority = newAuthority({ runId, members: ['A','B'], now: () => now });
+const port = portFor(authority,'A');
+const world = worldFixture({ runId, agentId:'A', now:()=>now, state:{ inventory:[{name:'oak_log',count:3,slot:0}] } });
+const worldAdapter = new WorldEvidenceAdapter({ worldAdapter:world,runId,agentId:'A',clock:()=>now });
+const worldEvidencePort = authority.registerWorldReader({agentId:'A',reader:input=>worldAdapter.read(input)});
+const runtime = new MctAgentRuntime({ agentId:'A',runId,now:()=>now,authority,worldEvidencePort,actionPort:{async execute(action){executions++;return {ok:true,status:'succeeded',actionId:action.actionId,effect:'collected'};}} });
+const events=[];runtime.subscribe(event=>events.push(event.type));runtime.start();
+try {
+    const observed=runtime.observe({id:'observation:1',runId,agentId:'A',type:'world.block',subject:'resource:oak',key:'available',value:true,confidence:0.95,observedAt:now,worldTick:20});
+    assert.equal(observed.observation.runId,runId);assert.equal(observed.beliefs['resource:oak:available'].status,'current');
+    const plan=await runtime.createPlan({id:'plan:runtime',creator:'A',members:['A','B'],objective:'collect and verify oak logs',tasks:[{id:'task:oak',description:'collect three oak logs',assignee:'A',acceptance:[{type:'world_state',key:'inventory'}]}]});
+    assert.equal(plan.plan.id,'plan:runtime');
+    await runtime.commitPlan({planId:plan.plan.id});
+    await command(portFor(authority,'B'),'plan.commit',{runId,planId:plan.plan.id},{},plan.plan.revision);
+    await runtime.commitTask({planId:plan.plan.id,taskId:'task:oak'});
+    const taskRef={runId,planId:plan.plan.id,taskId:'task:oak'};
+    const lease=await runtime.acquireTaskLease({taskRef,ttlMs:1000});assert.equal(lease.owner,'A');
+    await assert.rejects(runtime.admitIntent({id:'intent:no-lease',taskRef,goal:'invalid'}),error=>error.code==='LEASE_NOT_FOUND');
+    assert.equal(executions,0);
+    const result=await waitForIntent(runtime,'intent:oak',()=>runtime.admitIntent({id:'intent:oak',taskRef,lease,goal:'collect three oak logs',priority:5,choice:{capability:'wait',input:{durationMs:0}}}));
+    assert.equal(result.type,'action.completed');assert.equal(executions,1);
+    assert.ok(events.includes('runtime.action.started'));assert.ok(events.includes('runtime.action.completed'));
+    const reported=await command(port,'evidence.record',taskRef,{evidence:[{id:'evidence:report',kind:'world_state',source:'external_verifier',trust:'observed',independent:true,payload:{verified:true,inventory:[{name:'oak_log',count:3}]},observedAt:now}]});
+    assert.equal(reported.evidence[0].independent,false);
+    const reportedCheck=await runtime.verifyTask({taskRef,leaseId:lease.id,fence:lease.fence,evidenceIds:reported.evidence.map(item=>item.id)});
+    assert.equal(reportedCheck.result.verified,false);assert.ok(reportedCheck.result.reasons.includes('reported_evidence_not_sufficient_alone'));
+    await assert.rejects(runtime.verifyTask({taskRef,leaseId:lease.id,fence:lease.fence,verified:true}),error=>error.code==='PROOF_NOT_ACCEPTED');
+    const verified=await runtime.verifyTask({taskRef,leaseId:lease.id,fence:lease.fence,requirements:['inventory']});
+    assert.equal(verified.result.verified,true,JSON.stringify(verified.result));assert.equal(verified.verification.status,'verified');
+    const authoritative=await query(port,'task.get',taskRef);assert.equal(authoritative.status,'verified');assert.equal(authoritative.lease,null);
+    const snapshot=runtime.snapshot();assert.equal(snapshot.agentId,'A');assert.equal(runtime.collaboration,undefined);
+    assert.ok(snapshot.collaboration.plans.some(item=>item.id===plan.plan.id));assert.ok(snapshot.collaboration.verifications.some(item=>item.status==='verified'));
+    assert.equal(events.includes('verification.completed'),true);
+    console.log(JSON.stringify({ok:true,offline:true,realMinecraft:false,realLlmInvoked:false,observations:snapshot.observations.size,beliefs:Object.keys(snapshot.beliefs).length,events:snapshot.events.length,reported:reportedCheck.result.status,verified:verified.result.status,lease:lease.id}));
+} finally {runtime.dispose();worldEvidencePort.close();worldAdapter.close();}

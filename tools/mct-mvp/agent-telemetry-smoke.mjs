@@ -5,6 +5,7 @@ import { serverProxy } from '../../src/agent/mindserver_proxy.js';
 
 const events = [];
 process.env.MCT_TELEMETRY = '1';
+process.env.MCT_COORDINATION = '0';
 serverProxy.connected = true;
 serverProxy.socket = { emit: (name, event) => events.push({ name, event }) };
 
@@ -21,11 +22,13 @@ telemetry.attach();
 
 bot.emit('goal_updated', { x: 10, y: 65, z: 12, constructor: { name: 'GoalNear' } }, false);
 bot.emit('path_update', { status: 'success', cost: 11, time: 4, path: [
-    { x: 1, y: 65, z: 2 }, { x: 4, y: 65, z: 5 }, { x: 10, y: 65, z: 12 }
+    { x: 1, y: 65, z: 2 }, { x: 4, y: 65, z: 5, toBreak: [{ x: 4, y: 64, z: 5 }] }, { x: 10, y: 65, z: 12 }
 ] });
 const decisionId = telemetry.decisionRequested('system', 'find the destination');
 telemetry.decisionCompleted(decisionId, '!goTo(10,65,12)', '!goTo');
 const actionId = telemetry.actionStarted('goTo', decisionId);
+const pathEvent = events.find(({ event }) => event.kind === 'navigation.path_update').event;
+assert.deepEqual(pathEvent.payload.action_node, { x: 4, y: 65, z: 5, break_count: 1, place_count: 0, jump: false });
 assert.equal(events.at(-1).event.goal_id, null, 'new action must not inherit previous target');
 bot.emit('goal_updated', { x: 11, y: 65, z: 12, constructor: { name: 'GoalNear' } }, false);
 const currentGoal = events.at(-1).event;
@@ -64,7 +67,23 @@ assert.deepEqual(codeEvent.parent_ids, [`${codeActionId}:started`]);
 assert.equal(codeEvent.payload.code_recorded, false, 'generated code follows the text redaction switch');
 telemetry.samplePosition();
 
+// Navigation records must have one transport listener, regardless of how many
+// unrelated events have been emitted. Repeated registration used to leak it.
+telemetry.attach();
+assert.equal(bot.listenerCount('mct_navigation'), 1);
+const beforeNavigation = events.length;
+bot.emit('mct_navigation', { phase: 'started', target: { mode: 'area', x: 20, y: null, z: 12, radius: 2 }, policy: 'walk' });
+bot.emit('mct_navigation', { phase: 'ended', outcome: 'failed', error: 'Navigation search timeout' });
+assert.equal(events.length - beforeNavigation, 2);
+assert.equal(bot.listenerCount('mct_navigation'), 1);
+assert.equal(events.at(-2).event.payload.target.mode, 'area');
+assert.equal(events.at(-1).event.kind, 'navigation.ended');
+bot.emit('goal_updated', { mode: 'area', x: 20, y: null, z: 12, rangeSq: 4, constructor: { name: 'CoordinateGoal' } }, false);
+assert.equal(events.at(-1).event.payload.goal.mode, 'area');
+assert.equal(events.at(-1).event.payload.goal.y, undefined);
+
 telemetry.detach();
+assert.equal(bot.listenerCount('mct_navigation'), 0);
 serverProxy.connected = false;
 serverProxy.socket = null;
 

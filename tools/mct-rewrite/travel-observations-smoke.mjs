@@ -1,0 +1,18 @@
+import assert from 'node:assert/strict';
+import { serverPosition, serverHealth, serverDimension, trajectoryMetrics } from './travel-observations.mjs';
+const prefix = 'A has the following entity data: ';
+assert.deepEqual(serverPosition(prefix + '[1.5d, -64.0d, 2e2d]', 'A'), { x: 1.5, y: -64, z: 200 });
+for (const bad of ['[1d, 2d]', '[1d, NaNd, 3d]', '[1d, 2d, 3d] junk', '[1,2,3]']) assert.throws(() => serverPosition(prefix + bad, 'A'));
+assert.throws(() => serverPosition('B has the following entity data: [1d,2d,3d]', 'A'));
+assert.equal(serverHealth(prefix + '20.0f', 'A'), 20);
+assert.throws(() => serverHealth(prefix + 'unknown', 'A'));
+assert.equal(serverDimension(prefix + '"minecraft:overworld"', 'A'), 'overworld');
+assert.throws(() => serverDimension(prefix + 'null', 'A'));
+const row = (at, x, dimension = 'overworld') => ({ at, agents: { A: { position: { x, y: 64, z: 0 }, dimension } } });
+const metrics = trajectoryMetrics([row(0, 0), row(1000, 3), { at: 2000, agents: {} }, row(3000, 10), row(4000, 20, 'the_nether')], 'A', { x: 200, y: 64, z: 0 }, { x: 0, y: 64, z: 0 });
+assert.equal(metrics.sampledPathLengthLowerBound, 3, 'No invented line across missing data or dimensions.');
+assert.equal(metrics.initialHorizontalDistance, 200);
+assert.equal(metrics.validSamples, 4);
+assert.equal(metrics.closestSampledDistance, 180);
+assert.equal(trajectoryMetrics([], 'A', { x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 0 }).closestSampledDistance, null);
+console.log(JSON.stringify({ ok: true, offline: true, realMinecraft: false, realLlmInvoked: false, checks: 5 }));

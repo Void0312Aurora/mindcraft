@@ -55,6 +55,16 @@ await check('with a budget, nothing is folded below it: 200 turns all stay', asy
     assert.ok(h.tokenEstimate() < 272000);
 });
 
+await check('request formatting can change its snapshot without rewriting stored history', async () => {
+    const { strictFormat } = await imp('src/utils/text.js');
+    const h = new History(stubAgent([]));
+    h.turns = [{ role: 'system', content: ' state ' }, { role: 'user', content: ' hello ' }];
+    const snapshot = h.getHistory();
+    strictFormat(snapshot);
+    snapshot.push({ role: 'assistant', content: 'new' });
+    assert.deepEqual(h.turns, [{ role: 'system', content: ' state ' }, { role: 'user', content: ' hello ' }]);
+});
+
 await check('at the budget, the older half is folded in one summary call', async () => {
     Object.assign(settings, base, { context_budget_tokens: 2000, context_compact_fraction: 0.5, cache_friendly_prompt: true });
     const summaries = [];

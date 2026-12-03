@@ -45,6 +45,34 @@ async function worldCheck() {
     } finally { rcon.close(); }
 }
 
+async function publishCoordinationEvidence(world) {
+    const token = process.env.MCT_COORDINATION_VERIFIER_TOKEN || '';
+    if (!token || !world?.checked || !world.done) return { attempted: false, reason: 'world_not_done_or_token_missing' };
+    const port = Number(process.env.MCT_MINDSERVER_PORT || 8082);
+    const base = `http://127.0.0.1:${port}/mct/coordination`;
+    try {
+        const headers = { 'content-type': 'application/json', 'x-mct-coordination-token': token };
+        const stateResponse = await fetch(`${base}/state`, { headers });
+        if (!stateResponse.ok) return { attempted: true, published: false, reason: `state_http_${stateResponse.status}` };
+        const state = await stateResponse.json();
+        const candidates = (state.tasks || []).filter(task => task.metadata?.source === 'planbook'
+            && task.metadata?.task_id === 'task-3' && !['verified', 'cancelled'].includes(task.state));
+        const results = [];
+        for (const task of candidates) {
+            const response = await fetch(`${base}/evidence`, {
+                method: 'POST', headers,
+                body: JSON.stringify({ taskId: task.id, expectedRevision: task.revision, verify: true, evidence: [{
+                    type: 'world_state', data: { task_id: task.id, verified: true, run_id: runId, source: 'convo-score', world },
+                }] }),
+            });
+            results.push({ taskId: task.id, status: response.status, body: await response.json() });
+        }
+        return { attempted: true, published: results.length > 0, results };
+    } catch (error) {
+        return { attempted: true, published: false, reason: String(error?.message || error) };
+    }
+}
+
 // --- events
 const path = join(root, 'run/evidence', runId, 'events.jsonl');
 if (!existsSync(path)) throw new Error(`no events at ${path}`);
@@ -94,6 +122,7 @@ for (const a of agents) {
 }
 
 const world = await worldCheck();
+const coordinationEvidence = await publishCoordinationEvidence(world);
 // process kills and restarts. agent.killed is recorded since 2026-10-31; for
 // older runs a restart shows as a new id prefix in an agent's decision ids
 // (async run 13: MCT_A two, MCT_B one, none reported then).
@@ -125,6 +154,7 @@ const result = {
     minutes: +((tEnd - t0) / 60000).toFixed(1),
     task_done: world.checked ? world.done : 'unknown',
     world,
+    coordination_evidence: coordinationEvidence,
     messages: {
         sent: sent.length, bare_command_echoes: sent.filter(e => bareCommand(e.payload.text)).length,
         group_sent: groups.length, group_delivery: `${groupGot}/${groupWanted}`,

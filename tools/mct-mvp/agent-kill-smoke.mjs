@@ -12,6 +12,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { join } from 'node:path';
+import { EventEmitter } from 'node:events';
 import Vec3 from 'vec3';
 const root = fileURLToPath(new URL('../../', import.meta.url)); process.chdir(root);
 const require = createRequire(join(root, 'package.json'));
@@ -38,18 +39,22 @@ globalThis.setTimeout = (fn, ms, ...a) => realSetTimeout(fn, ms >= 5000 ? ms * S
 // as stop() or setGoal(null) is called, like the real one.
 function fakeBot() {
     const listeners = new Set();
-    const bot = {
-        registry, username: 'MCT_Smoke', output: '', interrupt_code: false, targetDigBlock: null, emit() {},
+    const bot = new EventEmitter();
+    Object.assign(bot, {
+        registry, username: 'MCT_Smoke', output: '', interrupt_code: false, targetDigBlock: null,
         entity: { position: new Vec3(0, 64, 0) }, game: { minY: -64 },
         blockAt: () => null,
         stopDigging() {}, collectBlock: { cancelTask: async () => {} }, pvp: { stop() {} },
         pathfinder: {
+            goal: {},
             setMovements() {}, getPathTo: () => ({ status: 'success', path: [] }),
+            *getPathFromTo() { while (true) yield { result: { status: 'partial', path: [] } }; },
+            isMoving: () => true,
             goto: () => new Promise((_, reject) => listeners.add(reject)),
             stop() { for (const r of listeners) { const e = new Error('Path was stopped'); e.name = 'PathStopped'; r(e); } listeners.clear(); },
-            setGoal(g) { if (g === null) this.stop(); },
+            setGoal(g) { this.goal = g; if (g === null) this.stop(); },
         },
-    };
+    });
     return bot;
 }
 function fakeAgent(bot) {
@@ -204,6 +209,30 @@ globalThis.setTimeout = realSetTimeout;
     assert.ok(drops(new pf.Movements(bot)).length > 0, 'the ledge model should let plain movements drop onto the tip');
     assert.deepEqual(drops(skills.makeMovements(bot)), [], 'makeMovements dropped onto the stalagmite');
     results.push(['dripstone: drop from a ledge', `plain lands at ${drops(new pf.Movements(bot)).join(' ')}; makeMovements does not`]);
+}
+
+// Surface navigation must propagate a failed goto rather than reporting a
+// successful escape. A partial preview also must not be described as noPath.
+{
+    const bot = fakeBot();
+    bot.modes = { isOn: () => false };
+    bot.blockAt = pos => {
+        if (pos.y === 65) return { name: 'stone', boundingBox: 'block', shapes: [[0, 0, 0, 1, 1, 1]], position: new Vec3(0, 65, 0) };
+        if (pos.y >= 66) return { name: 'air', boundingBox: 'empty', shapes: [], position: new Vec3(0, pos.y, 0) };
+        return null;
+    };
+    bot.pathfinder.getPathFromTo = function* () { yield { result: { status: 'partial', path: [] } }; };
+    bot.pathfinder.setGoal = function (goal) {
+        this.goal = goal;
+        if (goal) queueMicrotask(() => bot.emit('path_update', { status: 'timeout', path: [] }));
+        else this.stop();
+    };
+    const result = await skills.goToSurface(bot);
+    assert.equal(result, false, 'a failed surface route was reported as successful');
+    assert.match(bot.output, /Could not reach the selected surface/);
+    assert.match(bot.output, /Pathfinding stopped: Navigation search timeout/);
+    assert.doesNotMatch(bot.output, /Reached the selected surface/);
+    results.push(['surface: failed navigation and partial preview', 'reported as failure and unknown reachability']);
 }
 
 for (const [name, detail] of results) console.log(`ok  ${name}  (${detail})`);

@@ -46,6 +46,7 @@ function reply(input) {
     if (/go chop wood/.test(input)) return 'Chopping. !moveAway(30)'; // the long body action, see below
     if (/slowly start chopping/.test(input)) return 'Starting now. !moveAway(30)';
     if (/how is the wood/.test(input)) return 'Still chopping, about halfway.';
+    if (/finish before command/.test(input)) return 'Moving after finish. !moveAway(30)';
     if (/check your bag/.test(input)) return '!inventory';
     if (/^\nINVENTORY/.test(input)) return 'I have 3 oak_log so far.';
     if (/come here now/.test(input)) return 'Coming. !goToPlayer("MCT_B", 2)';
@@ -75,6 +76,10 @@ Object.assign(agent, {
         promptConvo: async () => {
             const input = lastInput;
             send({ type: 'model', name, input });
+            // Reproduce the race from the real run: the talk-only model call
+            // starts while a body action is active, but that action ends before
+            // the command response is processed by Agent._handleMessage.
+            if (/finish before command/.test(input)) workRelease?.('finished');
             await sleep(agent.slowModel ? 1500 : 60); // model latency
             return reply(input);
         },
