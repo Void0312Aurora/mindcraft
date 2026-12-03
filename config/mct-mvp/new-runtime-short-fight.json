@@ -1,0 +1,46 @@
+{
+  "schema_version": "mct-runtime/production/v1",
+  "agentId": "MCT_Fight",
+  "runId": "run:new-runtime-fight",
+  "minecraft": {
+    "host": "127.0.0.1",
+    "port": 25587,
+    "auth": "offline",
+    "version": "1.20.1",
+    "username": "MCT_Fight",
+    "plugins": true
+  },
+  "rcon": { "host": "127.0.0.1", "port": 25576 },
+  "postStartCommands": [
+    "give MCT_Fight minecraft:diamond_sword 1",
+    "execute at MCT_Fight run summon zombie ~3 ~ ~ {PersistenceRequired:1b}"
+  ],
+  "postStartDelayMs": 1000,
+  "model": { "profile": null, "providerName": "static-short-run" },
+  "runtime": {
+    "spawnTimeoutMs": 60000,
+    "autoObserveWorld": true,
+    "requiredCapabilities": ["fight", "observe"]
+  },
+  "staticDecision": {
+    "intentId": "intent:short-fight",
+    "choice": {
+      "capability": "fight",
+      "input": { "target": "zombie", "weapon": "diamond_sword", "timeoutMs": 15000 },
+      "taskId": "task:fight"
+    },
+    "status": "accepted",
+    "rationale": "bounded static fight probe"
+  },
+  "goal": "defeat one summoned zombie",
+  "task": {
+    "planId": "plan:fight",
+    "taskId": "task:fight",
+    "objective": "defeat one summoned zombie",
+    "description": "bounded short-run fight task",
+    "acceptance": [{ "type": "world_state", "key": "position" }],
+    "leaseMs": 30000
+  },
+  "oneShot": true,
+  "observeScope": "full"
+}

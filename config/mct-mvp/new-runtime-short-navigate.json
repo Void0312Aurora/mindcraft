@@ -1,0 +1,47 @@
+{
+  "schema_version": "mct-runtime/production/v1",
+  "agentId": "MCT_NavBot",
+  "runId": "run:new-runtime-navigate",
+  "minecraft": {
+    "host": "127.0.0.1",
+    "port": 25587,
+    "auth": "offline",
+    "version": "1.20.1",
+    "username": "MCT_NavBot",
+    "plugins": true
+  },
+  "model": {
+    "profile": null,
+    "providerName": "static-short-run"
+  },
+  "runtime": {
+    "spawnTimeoutMs": 60000,
+    "autoObserveWorld": true,
+    "requiredCapabilities": ["navigate", "observe"]
+  },
+  "staticDecision": {
+    "intentId": "intent:short-navigate",
+    "choice": {
+      "capability": "navigate",
+      "input": {
+        "target": { "x": 0.5, "y": 101, "z": 34.5 },
+        "range": 1,
+        "timeoutMs": 20000
+      },
+      "taskId": "task:navigate"
+    },
+    "status": "accepted",
+    "rationale": "bounded static navigate probe"
+  },
+  "goal": "observe the real world and navigate a few blocks",
+  "task": {
+    "planId": "plan:navigate",
+    "taskId": "task:navigate",
+    "objective": "navigate to the nearby target",
+    "description": "bounded short-run navigation task",
+    "acceptance": [{ "type": "world_state", "key": "position" }],
+    "leaseMs": 30000
+  },
+  "oneShot": true,
+  "observeScope": "full"
+}

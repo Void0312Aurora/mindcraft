@@ -1,0 +1,23 @@
+{
+  "schema_version": "mct-runtime/production/v2",
+  "runId": "run:mct-unified-team",
+  "minecraft": { "host": "127.0.0.1", "port": 25587, "auth": "offline", "version": "1.20.1", "plugins": true },
+  "model": { "providerName": "configured:deepseek", "profile": { "api": "deepseek", "model": "deepseek-chat", "url": "https://api.deepseek.com", "params": { "max_tokens": 2048, "temperature": 0 } } },
+  "runtime": { "spawnTimeoutMs": 60000, "autoObserveWorld": true },
+  "agents": [{ "agentId": "MCT_A" }, { "agentId": "MCT_B" }],
+  "autonomy": {
+    "goal": {
+      "id": "goal:shared-stone",
+      "objective": "共同规划分工、交换事实并持有总计四块圆石；计划、依赖、材料路线与恢复均由模型决定。",
+      "participants": ["MCT_A", "MCT_B"],
+      "acceptance": [{ "id": "stone", "type": "inventory", "subject": "aggregate", "item": "cobblestone", "min": 4, "dimension": "overworld" }],
+      "constraints": [{ "id": "health", "type": "health", "subject": "each", "min": 1, "dimension": "overworld" }],
+      "maxAgeMs": 5000
+    },
+    "maxDecisions": 80, "maxDurationMs": 600000, "modelTimeoutMs": 60000,
+    "actionTimeoutMs": 30000, "toolTimeoutMs": 15000, "maxTotalTokens": 600000,
+    "maxOutputTokens": 2048, "maxActions": 128, "historyLimit": 16, "maxTaskRows": 256,
+    "maxInboxMessages": 64, "maxTerrainCells": 256
+  },
+  "transport": { "host": "127.0.0.1", "port": 30887, "members": ["MCT_A", "MCT_B"] }
+}

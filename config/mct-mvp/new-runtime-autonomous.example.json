@@ -1,0 +1,22 @@
+{
+  "schema_version": "mct-runtime/production/v2",
+  "agentId": "MCT_Autonomous",
+  "runId": "run:mct-unified-position",
+  "minecraft": { "host": "127.0.0.1", "port": 25587, "auth": "offline", "version": "1.20.1", "plugins": true },
+  "model": { "providerName": "configured:deepseek", "profile": { "api": "deepseek", "model": "deepseek-chat", "url": "https://api.deepseek.com", "params": { "max_tokens": 2048, "temperature": 0 } } },
+  "runtime": { "spawnTimeoutMs": 60000, "autoObserveWorld": true, "requiredCapabilities": ["navigate", "observe", "wait", "stop"] },
+  "autonomy": {
+    "goal": {
+      "id": "goal:position",
+      "objective": "自主选择路线，抵达指定区域；信息不足时查询，失败时依据反馈调整。",
+      "participants": ["MCT_Autonomous"],
+      "acceptance": [{ "id": "destination", "type": "position", "subject": "MCT_Autonomous", "target": { "x": -64, "y": 64, "z": 32 }, "radius": 4, "dimension": "overworld" }],
+      "constraints": [{ "id": "health", "type": "health", "subject": "each", "min": 1, "dimension": "overworld" }],
+      "maxAgeMs": 5000
+    },
+    "maxDecisions": 32, "maxDurationMs": 600000, "modelTimeoutMs": 60000,
+    "actionTimeoutMs": 30000, "toolTimeoutMs": 15000, "maxTotalTokens": 250000,
+    "maxOutputTokens": 2048, "maxActions": 64, "historyLimit": 16, "maxTerrainCells": 256
+  },
+  "transport": { "host": "127.0.0.1", "port": 30887, "members": ["MCT_Autonomous"] }
+}

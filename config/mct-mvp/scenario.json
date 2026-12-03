@@ -1,8 +1,15 @@
 {
   "agents": ["MCT_A", "MCT_B", "MCT_C"],
-  "route": {"start": null, "destination": null, "arrivalRadius": 12},
+  "route": {
+    "name": "west",
+    "start": {"x": 0, "y": 101, "z": 32},
+    "destination": {"x": -800, "y": 101, "z": 32},
+    "arrivalRadius": 12
+  },
   "requiredNights": 1,
-  "sleepPolicy": "pending",
-  "initialItemsPerAgent": {"stone_axe": 1, "stone_pickaxe": 1, "oak_log": 4, "bread": 2, "torch": 4},
-  "notes": "Initial items are a proposal. Survey A/B and decide the sleep policy before starting a model run. No route or survival result has been validated."
+  "sleepPolicy": "allow-sleep",
+  "sleep": {"rule": "all players in bed skip the night", "playersSleepingPercentage": 100, "spectatorBlocksSleep": false},
+  "deaths": "respawn",
+  "initialItemsPerAgent": {},
+  "notes": "User-confirmed 2026-10-29 (route, sleep, empty start) and 2026-10-31 (deaths respawn at the start). Route survey 2026-10-29: no water on the way, trees all along, animals at x=-144..-208. Checked 2026-10-31: a spectator (MCT_Observer) does not block the night skip at playersSleepingPercentage 100."
 }

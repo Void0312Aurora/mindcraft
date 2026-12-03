@@ -1,0 +1,47 @@
+{
+  "schema_version": "mct-runtime/production/v1",
+  "agentId": "MCT_Sleep",
+  "runId": "run:new-runtime-sleep",
+  "minecraft": {
+    "host": "127.0.0.1",
+    "port": 25587,
+    "auth": "offline",
+    "version": "1.20.1",
+    "username": "MCT_Sleep",
+    "plugins": true
+  },
+  "rcon": { "host": "127.0.0.1", "port": 25576 },
+  "postStartCommands": [
+    "execute at MCT_Sleep run setblock ~1 ~ ~ minecraft:red_bed[facing=east,part=foot,occupied=false]",
+    "execute at MCT_Sleep run setblock ~2 ~ ~ minecraft:red_bed[facing=east,part=head,occupied=false]",
+    "time set night"
+  ],
+  "postStartDelayMs": 1000,
+  "model": { "profile": null, "providerName": "static-short-run" },
+  "runtime": {
+    "spawnTimeoutMs": 60000,
+    "autoObserveWorld": true,
+    "requiredCapabilities": ["sleep", "observe"]
+  },
+  "staticDecision": {
+    "intentId": "intent:short-sleep",
+    "choice": {
+      "capability": "sleep",
+      "input": { "maxDistance": 16 },
+      "taskId": "task:sleep"
+    },
+    "status": "accepted",
+    "rationale": "bounded static sleep probe"
+  },
+  "goal": "sleep in a prepared nearby bed",
+  "task": {
+    "planId": "plan:sleep",
+    "taskId": "task:sleep",
+    "objective": "sleep in a prepared nearby bed",
+    "description": "bounded short-run sleep task",
+    "acceptance": [{ "type": "world_state", "key": "position" }],
+    "leaseMs": 30000
+  },
+  "oneShot": true,
+  "observeScope": "full"
+}

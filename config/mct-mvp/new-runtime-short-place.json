@@ -1,0 +1,43 @@
+{
+  "schema_version": "mct-runtime/production/v1",
+  "agentId": "MCT_Place",
+  "runId": "run:new-runtime-place",
+  "minecraft": {
+    "host": "127.0.0.1",
+    "port": 25587,
+    "auth": "offline",
+    "version": "1.20.1",
+    "username": "MCT_Place",
+    "plugins": true
+  },
+  "rcon": { "host": "127.0.0.1", "port": 25576 },
+  "postStartCommands": ["give MCT_Place minecraft:stone 1"],
+  "postStartDelayMs": 1000,
+  "model": { "profile": null, "providerName": "static-short-run" },
+  "runtime": {
+    "spawnTimeoutMs": 60000,
+    "autoObserveWorld": true,
+    "requiredCapabilities": ["place", "observe"]
+  },
+  "staticDecision": {
+    "intentId": "intent:short-place",
+    "choice": {
+      "capability": "place",
+      "input": { "block": "stone", "target": "$self_adjacent" },
+      "taskId": "task:place"
+    },
+    "status": "accepted",
+    "rationale": "bounded static place probe"
+  },
+  "goal": "place one stone block next to the bot",
+  "task": {
+    "planId": "plan:place",
+    "taskId": "task:place",
+    "objective": "place one stone block next to the bot",
+    "description": "bounded short-run place task",
+    "acceptance": [{ "type": "world_state", "key": "position" }],
+    "leaseMs": 30000
+  },
+  "oneShot": true,
+  "observeScope": "full"
+}

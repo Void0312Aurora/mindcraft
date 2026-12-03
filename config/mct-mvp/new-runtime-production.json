@@ -1,0 +1,32 @@
+{
+  "schema_version": "mct-runtime/production/v1",
+  "agentId": "MCT_Production",
+  "runId": "run:mct-production",
+  "minecraft": {
+    "host": "127.0.0.1",
+    "port": 25587,
+    "auth": "offline",
+    "version": "1.20.1",
+    "username": "MCT_Production",
+    "plugins": true
+  },
+  "model": {
+    "providerName": "configured:deepseek",
+    "profile": {
+      "api": "deepseek",
+      "model": "deepseek-chat",
+      "url": "https://api.deepseek.com"
+    }
+  },
+  "runtime": {
+    "spawnTimeoutMs": 60000,
+    "autoObserveWorld": true,
+    "requiredCapabilities": ["navigate", "wait", "observe", "collect", "place", "craft", "fight", "sleep"]
+  },
+  "transport": {
+    "host": "127.0.0.1",
+    "port": 30887,
+    "members": ["MCT_Production"]
+  },
+  "observeScope": "full"
+}

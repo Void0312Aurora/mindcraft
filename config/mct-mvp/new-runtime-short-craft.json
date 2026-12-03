@@ -1,0 +1,43 @@
+{
+  "schema_version": "mct-runtime/production/v1",
+  "agentId": "MCT_Craft",
+  "runId": "run:new-runtime-craft",
+  "minecraft": {
+    "host": "127.0.0.1",
+    "port": 25587,
+    "auth": "offline",
+    "version": "1.20.1",
+    "username": "MCT_Craft",
+    "plugins": true
+  },
+  "rcon": { "host": "127.0.0.1", "port": 25576 },
+  "postStartCommands": ["give MCT_Craft minecraft:oak_log 1"],
+  "postStartDelayMs": 1000,
+  "model": { "profile": null, "providerName": "static-short-run" },
+  "runtime": {
+    "spawnTimeoutMs": 60000,
+    "autoObserveWorld": true,
+    "requiredCapabilities": ["craft", "observe"]
+  },
+  "staticDecision": {
+    "intentId": "intent:short-craft",
+    "choice": {
+      "capability": "craft",
+      "input": { "item": "oak_planks", "recipeId": "recipe:de6d87464bf433ebf128b551", "count": 1 },
+      "taskId": "task:craft"
+    },
+    "status": "accepted",
+    "rationale": "bounded static craft probe"
+  },
+  "goal": "craft oak planks from one oak log",
+  "task": {
+    "planId": "plan:craft",
+    "taskId": "task:craft",
+    "objective": "craft oak planks from one oak log",
+    "description": "bounded short-run craft task",
+    "acceptance": [{ "type": "world_state", "key": "inventory" }],
+    "leaseMs": 30000
+  },
+  "oneShot": true,
+  "observeScope": "full"
+}

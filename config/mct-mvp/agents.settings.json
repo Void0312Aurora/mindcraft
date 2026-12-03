@@ -10,6 +10,7 @@
   "speak": false,
   "chat_ingame": true,
   "language": "en",
+  "response_language": "zh-CN",
   "render_bot_view": false,
   "allow_insecure_coding": true,
   "code_timeout_mins": 5,

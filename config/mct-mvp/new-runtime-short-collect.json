@@ -1,0 +1,31 @@
+{
+  "schema_version": "mct-runtime/production/v1",
+  "agentId": "MCT_Collect",
+  "runId": "run:new-runtime-collect",
+  "minecraft": {
+    "host": "127.0.0.1",
+    "port": 25587,
+    "auth": "offline",
+    "version": "1.20.1",
+    "username": "MCT_Collect",
+    "plugins": true
+  },
+  "model": { "profile": null, "providerName": "static-short-run" },
+  "runtime": {
+    "spawnTimeoutMs": 60000,
+    "autoObserveWorld": true,
+    "requiredCapabilities": ["collect", "observe"]
+  },
+  "staticDecision": {
+    "intentId": "intent:short-collect",
+    "choice": {
+      "capability": "collect",
+      "input": { "target": { "x": -6, "y": 102, "z": 35 }, "block": "stone", "tool": "wooden_pickaxe", "pickup": { "item": "cobblestone", "minCount": 1 }, "pickupWaitMs": 2000 }
+    },
+    "status": "accepted",
+    "rationale": "fixed explicit-target fixture; requires observed stone, pickaxe and reachable pose prepared separately; no automatic setup"
+  },
+  "goal": "collect one cobblestone from the explicitly prepared stone fixture; action evidence only, not automatic Task verification",
+  "oneShot": true,
+  "observeScope": "full"
+}
