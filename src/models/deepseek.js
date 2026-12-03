@@ -30,7 +30,8 @@ export class DeepSeek {
         return reasoning;
     }
 
-    async sendRequest(turns, systemMessage, stop_seq='***') {
+    async sendRequest(turns, systemMessage, stop_seq='***', options = {}) {
+        this.lastUsage = null;
         let messages = [{'role': 'system', 'content': systemMessage}].concat(turns);
 
         messages = strictFormat(messages);
@@ -42,15 +43,17 @@ export class DeepSeek {
             ...(this.params || {})
         };
 
+        const generationCap = options.generation?.maxTokens;
+        if (generationCap !== undefined) {
+            if (!Number.isSafeInteger(generationCap) || generationCap < 1) throw Object.assign(new Error('generation.maxTokens must be a positive integer.'), { code: 'INVALID_OUTPUT_BUDGET' });
+            pack.max_tokens = Number.isSafeInteger(pack.max_tokens) && pack.max_tokens > 0 ? Math.min(pack.max_tokens, generationCap) : generationCap;
+        }
+
         let res = null;
         try {
             console.log('Awaiting deepseek api response...')
             // console.log('Messages:', messages);
-            let completion = await this.openai.chat.completions.create(pack);
-            if (completion.choices[0].finish_reason == 'length')
-                throw new Error('Context length exceeded'); 
-            console.log('Received.')
-            res = completion.choices[0].message.content;
+            let completion = await this.openai.chat.completions.create(pack, { signal: options.signal });
             const u = completion.usage;
             if (u) this.lastUsage = {
                 prompt_tokens: u.prompt_tokens, completion_tokens: u.completion_tokens,
@@ -58,6 +61,13 @@ export class DeepSeek {
                 cache_miss_tokens: u.prompt_cache_miss_tokens ?? null,
                 reasoning_tokens: u.completion_tokens_details?.reasoning_tokens ?? null
             };
+            if (completion.choices[0].finish_reason === 'length') {
+                throw Object.assign(new Error('Model response reached the output token limit.'), {
+                    code: 'MODEL_OUTPUT_LIMIT', finishReason: 'length', usage: this.lastUsage,
+                });
+            }
+            console.log('Received.')
+            res = completion.choices[0].message.content;
             // Thinking mode returns its reasoning separately. Keep it per request
             // (chat, coding and memory calls overlap on this object) so an empty or
             // odd reply can be explained afterwards.
@@ -69,6 +79,9 @@ export class DeepSeek {
             }
         }
         catch (err) {
+            if (err.code === 'MODEL_OUTPUT_LIMIT') throw err;
+            if (options.signal?.aborted) throw Object.assign(new Error('model request cancelled'), { code: 'CANCELLED' });
+            if (options.signal) throw err;
             if ((err.message == 'Context length exceeded' || err.code == 'context_length_exceeded') && turns.length > 1) {
                 console.log('Context length exceeded, trying again with shorter context.');
                 return await this.sendRequest(turns.slice(1), systemMessage, stop_seq);

@@ -9,6 +9,8 @@ import { promises as fs } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { selectAPI, createModel } from './_model_map.js';
+import { serverProxy } from '../agent/mindserver_proxy.js';
+import { responseLanguageInstruction } from '../utils/agent_language.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -232,6 +234,13 @@ export class Prompter {
                 prompt = await this.replaceStrings(this.profile.conversing, messages, this.convo_examples);
                 request = messages;
             }
+            const languageInstruction = responseLanguageInstruction();
+            if (languageInstruction) prompt += '\n\n' + languageInstruction;
+            // The board is live context, not a memory-summary claim. Append it
+            // after history/state in both prompt layouts to preserve caching.
+            const planContext = serverProxy.planContext(this.agent.name);
+            request = [...request, { role: 'system', content: planContext +
+                (serverProxy.connected ? '' : '\nPlanning sync unavailable: this local state cannot prove approval; do not infer a shared commitment.') }];
             let generation;
 
             try {
@@ -311,18 +320,27 @@ export class Prompter {
 
     async promptCoding(messages) {
         if (this.awaiting_coding) {
-            console.warn('Already awaiting coding response, returning no response.');
-            return '```//no response```';
+            console.warn('Already awaiting coding response; refusing a duplicate coding request.');
+            return null;
         }
         this.awaiting_coding = true;
-        await this.checkCooldown();
-        let prompt = this.profile.coding;
-        prompt = await this.replaceStrings(prompt, messages, this.coding_examples);
+        try {
+            await this.checkCooldown();
+            let prompt = this.profile.coding;
+            prompt = await this.replaceStrings(prompt, messages, this.coding_examples);
+            const languageInstruction = responseLanguageInstruction();
+            if (languageInstruction) prompt += '\n\n' + languageInstruction;
 
-        let resp = await this.code_model.sendRequest(messages, prompt);
-        this.awaiting_coding = false;
-        await this._saveLog(prompt, messages, resp, 'coding', this.code_model);
-        return resp;
+            const resp = await this.code_model.sendRequest(messages, prompt);
+            await this._saveLog(prompt, messages, resp, 'coding', this.code_model);
+            return resp;
+        }
+        finally {
+            // A failed provider request must not leave the prompter permanently
+            // busy.  Otherwise every later !newAction is turned into a fake
+            // code block and repeatedly linted until the action budget is spent.
+            this.awaiting_coding = false;
+        }
     }
 
     async promptMemSaving(to_summarize) {
