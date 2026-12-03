@@ -427,3 +427,146 @@ run 12 暴露了三个问题，用户据此调整了流程：
   - 第二个 `!proposeEndGoal` 会加入已有投票。
 
   以下 5 条规则逐一撤掉后，都有检查项失败：`!endGoal` 不需投票、进行中投票解锁 `!endGoal`、弃权阻塞全体一致、不去重、不按投票逐个执行。
+
+### run 13 结果与暴露的问题（2026-10-30）
+
+run 13（`convo-async-20261030-13`）用来验证"先投票、再 `!endGoal`"的流程。
+
+| 指标 | 结果 |
+| --- | --- |
+| RCON 判定 | 通过（工作台 19,99,31；熔炉 19,99,32；箱子 18,99,31，4 根木棍） |
+| 用时 | 8.9 分钟 |
+| 消息 / 命令回显 | 68 / 0 |
+| DeepSeek 调用 | 约 469 次（其中 139 次是记忆摘要） |
+| 死亡 | B 1 次（第 464 秒） |
+| 进程被强制结束 | 3 次（当时的 `convo-score` 没有统计） |
+| 投票 | vote-1 被 A 投 no 否决；vote-2 三票 yes 通过 |
+
+投票流程第一次在实机里走完：C 在投票还开着时调用 `!endGoal`，被拒绝；vote-2 通过后三人各自 `!endGoal`。暴露的问题和根因：
+
+- **A 被结束 2 次：unstuck 的计时器泄漏。** `modes.js` 的 unstuck 先设一个 10 秒后 `cleanKill` 的计时器，再 `await moveAway`。新命令打断 moveAway 时会抛出 PathStopped 或 GoalChanged，`clearTimeout` 执行不到，Bot 已经脱困，进程还是被结束。run 09 里 C 被结束也是这个原因，不是"卡了 10 秒逃不出去"。
+- **B 被结束 1 次：`!stop` 后 collectBlocks 停不下来。** mineflayer-collectblock 捡掉落物时先 `goto` 再等物品消失。`goto` 遇到空的 partial 路径会直接返回，之后等待物品被捡起的 Promise 既没有超时，也不能取消；`pathfinder.stop()` 管不到它，`cancelTask()` 又在等 collect 结束。25 秒后 ActionManager 强制结束进程。另外，`skills.collectBlock` 的 catch 里有 `continue`，跳过了循环末尾的中断检查。
+- **B 被石笋刺死。** 死亡点 (18,83,7) 有 pointed_dripstone。它的碰撞箱是 `block`，pathfinder 把它当成一个能站上去的台阶。
+- **检查把"看不到"报成"没完成"。** A 离箱子 21 格，打不开箱子，检查报 FAIL，A 于是投了 no。A 在 38 格外、B 在 32 格外跑检查，都得到"6 格内没有工作台"，因为检查以 Bot 为中心、在 24 格半径内搜索。
+- **参数解析失败 4 次。** 1 次是 A 写了中文弯引号 `!vote(“vote-1”, …)`，3 次是 `!groupMessage 文字` 没加括号。
+- **进程被结束没有留下记录。** 原因只写进了 `bots/<名字>/histories`，遥测和控制台里都没有，`convo-score` 也不统计。
+- **run.json 一直停在 `running`。** `convo-run.mjs` 用 `taskkill /F` 结束进程，MindServer 来不及写结束状态。
+
+### run 13 之后的修正（2026-10-31）
+
+- **unstuck**：`modes.js` 用 try/finally 清掉计时器。`tools/mct-mvp/agent-kill-smoke.mjs` 用旧写法能复现原来的 kill，修正后不再出现。
+- **collectBlocks 能停下**：`skills.collectBlock` 在循环开头和 catch 里都检查中断。`patches/mineflayer-collectblock+1.6.0.patch` 给 pickup 等待加了 10 秒超时，`cancelTask()` 立即结束这个等待，并且不再每次累积一个 `collectBlock_finished` 监听（run 13 日志里的 MaxListeners 警告就来自这里）。
+- **石笋**：`skills.js` 的 `makeMovements` 取代各处的 `new pf.Movements(bot)`，`avoidHazards` 用四条规则：身体不进入石笋格（blocksToAvoid）；走、跳不停在石笋上（step exclusion）；下落不落在石笋上（包一层 getLandingBlock）；跳跃（parkour）不落在石笋上（包一层 getNeighbors）。最后这条是实机检查时才发现的：parkour 不检查落点格，Bot 能从 (18,84,5) 直接跳到 (18,84,7)。`tools/mct-mvp/dripstone-path-check.mjs` 在生存服上验证：不加避让时规划的路线经过 (18,84,7)，加了就绕开；实际从地道口走到场地，生命一直是 20。判断时要用 success 路径和每个点的格子坐标：处理后的路径点会落在方块顶面，站在石笋上显示为 (18.44, 83.69, 7.44)。
+- **检查结果分三种**：`goal_checks.js` 改成以场地为中心搜索（`bot.findBlocks` 的 `point` 参数，范围和评分脚本一样是 ±6、±3、±6）。结果分 PASSED、NOT DONE、UNKNOWN：区块没加载、箱子打不开时报 UNKNOWN，并写出离场地几格。箱子离眼睛超过 6 格就不去打开，因为 1.20 服务器不接受 6 格外的方块交互，以前每次都要等 mineflayer 的 20 秒超时。UNKNOWN 时 `!proposeEndGoal` 不发起投票，`!vote yes` 不计票；`!vote no` 不加限制。
+- **参数解析**：`commands/index.js` 把 “ ” 当作字符串引号，字符串里的弯撇号照常保留；参数个数不对时，报错里附上正确写法，例如 `Use: !groupMessage("message")`。
+- **进程被结束的记录**：`cleanKill` 先发 `agent.killed {reason, code}`，等 300 毫秒再退出，并防止重复执行；已用真实 MindServer 验证事件能在退出前送达。`ActionManager.stop` 超过 5 秒还没停下时，发 `action.stop_slow`，带上 `bot.skillStep`（当前卡在哪一步）。`convo-score` 增加"进程重启"一项：统计 `agent.killed`，旧的运行按每个 Agent 的 decision_id 前缀变化来数；用 run 13 验证，补报出 A 2 次、B 1 次。
+- **run.json**：`convo-run.mjs` 结束进程后把 `status` 写成 `stopped`，并写上 `endedAt`。
+- **goal.check 遥测**：payload 带上 `status`。
+
+### 长上下文与缓存（2026-10-31）
+
+run 13 时 `max_messages` 是默认的 15，每次摘要 5 条，所以模型每次只看到 10–14 条历史，覆盖最近 20–40 秒。上下文里最早的队友消息，p50 是 15–23 秒前。窗口里约 65% 的文字是重复的提示：自提示消息每次重抄整段目标，占 40%；群聊消息末尾的说明占 13%；"You are still doing …"占 12%。记忆摘要每次都是一次单独的模型调用，上限 500 字。
+
+实测 deepseek-flash：上下文上限 1,048,576 token（故意发超长请求，从 API 报错里读到）。闲时价格每 1M token：缓存命中 $0.003，未命中 $0.15，输出 $0.6；忙时加倍。缓存按前缀匹配：在已有对话后面追加 10 轮，7622 个 token 里命中 6656 个；在开头附近改一行，一个都不命中。原来的 system prompt 是 人设 → 目标 → 记忆 → STATS → 背包 → 命令文档。STATS 每次调用都变，又排在约 1 万字符的命令文档前面，所以后面的内容全部不命中。
+
+改动（`history.js`、`prompter.js`、`deepseek.js`、`self_prompter.js`、`conversation.js`），全部受新配置项控制，`settings.js` 里默认关闭，原版行为不变：
+
+| 配置项（`config/mct-mvp/agents.settings.json`） | 值 | 作用 |
+| --- | --- | --- |
+| `cache_friendly_prompt` | `true` | system 只放人设和命令文档；目标、记忆、STATS、背包作为最后一条 CURRENT STATE 消息，带当前时间 |
+| `context_budget_tokens` | `272000` | 历史只追加不滑动；超过预算时才压缩，`max_messages` 不再适用 |
+| `context_compact_fraction` | `0.5` | 压缩时把较早的一半一次压成摘要；切点不落在命令和它的结果之间 |
+| `memory_max_chars` | `1500` | 摘要上限 |
+
+另外：紧挨着的两条相同系统提示只留一条；自提示消息只在第一次和目标变化时写出完整目标；群聊附加说明第一次写完整，之后用一句短话；重启后读回原来的历史，并继续写同一个历史文件。`deepseek.js` 取出每次请求的命中和未命中 token 数，作为 `model.usage` 事件记录；`convo-score` 统计调用次数、命中率和费用。
+
+用 run 13 里 A 的真实历史按新结构回放 6 次请求，每次多加 15 条：prompt 从 6.3k 涨到 10.4k token，命中率一直在 95–98%，未命中的只有新加的 240–340 个 token。`tools/mct-mvp/context-smoke.mjs` 11 项覆盖默认配置行为不变、预算内不压缩、到预算时一次压缩一半、切点规则、去重、摘要上限、重启后读回、system prompt 在两次调用间不变、自提示消息只写一次完整目标。
+
+一次 9 分钟的运行，每个 Agent 的上下文大约 1.5 万 token，272k 预算用到的不到 6%，run 14–16 都没有触发压缩。
+
+**命中率为什么从 run 14 的 90.8% 降到 run 15 的 85.4%：** 每次调用未命中的 token 数在两次运行里几乎一样，中位数都约 790，大部分是每次都变的 CURRENT STATE 块，其余是新追加的几条历史。冷启动和前缀断开都很少。run 15 用时短、历史少，平均 prompt 只有 5.6k token（run 14 是 9.5k），同样的未命中量占比就变大了。总费用从 $0.079 降到了 $0.026。
+
+### run 14 结果（2026-10-31）
+
+run 14（`convo-async-20261031-14`）第一次用新的上下文结构。跑之前把石笋避让关掉了：当时实测它像是不起作用，后来查明那次测的只是 partial 路径，结论不成立。
+
+| 指标 | run 13 | run 14 |
+| --- | --- | --- |
+| 用时 | 8.9 分钟 | 6.1 分钟 |
+| 消息 | 68 | 102 |
+| 模型调用（其中记忆摘要） | 约 469（139） | 344（0） |
+| 缓存命中率 | 没记录 | 90.8% |
+| 费用（闲时标价） | 没记录 | $0.079 |
+| 进程被结束 / 死亡 | 3 / 1 | 0 / 0 |
+| 投票轮数 | 2 | 1 |
+
+上下文从开局 3.4k token 涨到结束时 1.6 万 token，一次都没有压缩。
+
+**B 在第 18–184 秒发了 33 条群聊，全队消息因此变多。** B 开局没有镐子，什么也干不了。这 33 条里，14 条是自提示循环那一步逼出来的，19 条是回复群聊。自提示要求"下一条必须带命令"，连续 3 次不带命令就停掉自提示，B 能选的命令只剩发消息和查询。推理里反复出现"Nothing to do but wait … But the system says my next response MUST contain a command"。`!timeline` 只是一个可选查询，B 一共只调用了 6 次，其中只有 4 次紧挨着发言之前。
+
+**givePlayer 失败 4 次。** 其中 3 次是真的没送到：东西落在接收方 C 几格外，C 当时关了 item_collecting，没有走过去捡。剩下 1 次是 12 秒后才收到，超出了原来的 3 秒窗口。另外有 2 次 `!groupMessage` 解析失败，原因是消息里嵌了一个带 `\"` 的命令示例。
+
+### `!wait` 与 @ 点名（2026-10-31）
+
+`!wait(秒数, "原因")`（`commands/actions.js`）是一个动作，秒数由 Agent 自己定，范围 5–300。它算作带了命令，不会触发自提示的停止规则；等待期间不调用模型。等待期间暂停 unstuck（站着不动就是目的），item_collecting 照常（`modes.js` 把 `action:wait` 加进它的 interrupts），因为队友扔过来的东西往往正是它在等的。结果写进 `bot.output`：时间到了返回"这段时间没人给你发消息，先看看东西到了没有"，被打断返回"因为 X 发了消息而结束"，`!stop` 也能结束等待。遥测 `agent.wait` 记 start 和 end 两个阶段，end 带 `ended_by`。
+
+第一版的规则是：任何一个 Agent 发消息都会结束等待。run 15 里 14 次等待，12 次被消息结束，2 次等满时间。被消息结束的 12 次里：
+
+| 打断等待的消息 | 次数 | 例子 |
+| --- | --- | --- |
+| 点名了等待的人 | 6 | B 在等镐子，C 发 "Pickaxe delivered to MCT_B" |
+| 来自它在等的人，内容相关 | 2 | C 在等 A 的木头，A 发 "on it, gathering ~6 logs" |
+| 与它无关 | 4 | B 在等 C 的镐子，A 对 C 说"我在砍树" |
+
+用户据此定下 @ 点名：群聊里写 `@MCT_B` 表示这条是给 B 的，`@all` 表示给所有人。不点名的群聊照样发给所有人，只是不会结束别人的 `!wait`。能结束等待的是：私聊、点名自己或 `@all` 的群聊、交物品的通知。`conversation.js` 的 `mentionsIn` 从文本里找出点名，`sendToGroup` 把 `mentions` 放进消息信封和 `message.sent` 遥测。`!groupMessage` 的说明和群聊附加说明都提示"给某个队友的消息写上 @名字"。不带 `@` 的名字不算点名。
+
+### givePlayer 的修正（2026-10-31）
+
+givePlayer 的做法是走到对方身边，把物品扔在地上，等对方捡。原来判断成功的代码在扔完之后才注册一个 `playerCollect` 的一次性监听，只等 3 秒。这有三个问题：任何人的第一次拾取都会把这个监听用掉；刚扔出的物品约 2 秒后才能被捡起；接收方常站在 2–5 格外，要走过去才捡得到。run 15 报的 2 次"失败"其实都送到了（C 的 oak_log 在第 114 秒从 0 变成 6，第 183 秒变成 4），A 却对全队说 "Give failed"。
+
+现在 `skills.giveToPlayer`：
+- 记下这次扔出的物品实体，盯住它们分别被谁捡走，最多等 10 秒。结果是"X 收到 n 个"、"被 Y 捡走了"或者"n 个还在地上 (x,y,z)，X 还没捡"。
+- 扔完朝远离接收方的方向退开，最多 1.8 秒。实机测试发现，给出方站在原地会把自己扔的东西捡回去。
+- 通过 `bot.notifyGive` → `convoManager.sendNotice` 给接收方发一条系统通知，例如 "MCT_A dropped 6 oak_log for you at (11, 100, 40). Pick them up…"。这条通知也会结束接收方的 `!wait`。
+- 去掉了每次交物品输出里多出来的 "99"，那是一行打印 y 坐标的残留日志。
+
+`tools/mct-mvp/give-live-check.mjs` 用两个脚本 Bot 在生存服上验证：正常交付报"收到 6 个"，对方确实拿到；对方走开不捡时，报"4 个还在地上"，带位置。
+
+按用户的决定，不强制禁止关掉 item_collecting，先观察 Agent 收到通知后会不会自己重新打开。
+
+### run 15 / run 16 结果（2026-10-31）
+
+run 15（`convo-async-20261031-15`）加上了 `!wait`，那时还是任何消息都能结束等待。run 16（`convo-async-20261031-16`）加上了 @ 点名和 givePlayer 的修正，由用户自己运行。
+
+| 指标 | run 13 | run 14 | run 15 | run 16 |
+| --- | --- | --- | --- | --- |
+| RCON 判定 | 通过 | 通过 | 通过 | 通过 |
+| 用时 | 8.9 分钟 | 6.1 分钟 | 4.6 分钟 | 7.6 分钟 |
+| 消息 | 68 | 102 | 23 | 19 |
+| 模型调用 | 约 469 | 344 | 128 | 121 |
+| 缓存命中率 | 没记录 | 90.8% | 85.4% | 84.8% |
+| 费用（闲时标价） | 没记录 | $0.079 | $0.026 | $0.025 |
+| 进程被结束 | 3 | 0 | 0 | 0 |
+| 死亡 | 1 | 0 | 0 | 0 |
+| 投票轮数 | 2 | 1 | 1 | 1 |
+
+run 15：B 在第 5–88 秒没有镐子，这期间只在前 17 秒发了 4 条消息，之后都在 `!wait`。run 14 里 B 在同样的处境下发了 33 条。A 两次自己关掉了 item_collecting。
+
+run 16：19 条群聊全部用了 @。11 次等待里，8 次被点名消息或交物品通知结束，3 次等满时间，没有再出现被无关消息打断的情况。没有 Agent 关 item_collecting，交物品通知一共发了 17 条。5 次交物品里 3 次顺利收到；1 次被路过的 B 抢先捡走，系统如实报出，这是"扔在地上"本身的性质。剩下 1 次报"16 个还在地上"，C 在 10 秒窗口结束约 2 秒后才捡到（C 的 cobblestone 在第 299 秒从 5 变成 21）。报告在当时是对的，B 的反应也只是 @C 提醒去捡，所以先不改。
+
+### 测试一览（2026-10-31）
+
+不需要 Minecraft 的 smoke（`npm run mct:<名字>`）：
+
+| 测试 | 项数 |
+| --- | --- |
+| `async-convo-smoke` | 20 |
+| `goal-check-smoke` | 13 |
+| `votes-smoke` | 16 |
+| `goal-vote-smoke` | 17 |
+| `command-parse-smoke` | 10 |
+| `context-smoke` | 11 |
+| `agent-kill-smoke` | 6 |
+| `wait-smoke` | 9 |
+
+需要生存服（25587，RCON 25576）的实机检查，用脚本 Bot，不调用模型：`tools/mct-mvp/give-live-check.mjs`（交物品）、`tools/mct-mvp/dripstone-path-check.mjs [--walk]`（石笋避让）、`tools/mct-mvp/goal-check-live.mjs`（完成检查）。

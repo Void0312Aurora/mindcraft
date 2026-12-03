@@ -14,10 +14,99 @@
   <a href="https://github.com/mindcraft-bots/mindcraft/blob/main/minecollab.md">MineCollab</a>
 </p>
 
-> [!Caution]
-Do not connect this bot to public servers with coding enabled. This project allows an LLM to write/execute code on your computer. The code is sandboxed, but still vulnerable to injection attacks. Code writing is disabled by default, you can enable it by setting `allow_insecure_coding` to `true` in `settings.js`. Ye be warned.
+## Current default: unified MCT goals
 
-# Getting Started
+`npm start` runs [main-mct.js](<main-mct.js>), not the legacy agent entry. Navigation and resource work use the same `UnifiedGoalController`, one per participating agent. A run has one shared coordination Authority for local Runtime calls and network RPC. The LLM creates its own task DAG, chooses queries, routes, recipes, assignments and recovery; the host does not create a delivery task or a scripted strategy.
+
+**The three architecture changes are implemented and exercised:** the default is no longer navigation-only; model-owned plans replace the automatic delivery task; and local/RPC execution shares one Authority. Real paid single-agent resource/navigation and a separate two-agent cooperation/rendezvous scenario passed independent world acceptance. The separate two-agent material-search/delivery attempts remain recorded failures, not claimed successes. See [the unified-goals report](<docs/mct-mvp/UNIFIED-GOALS-20261109.md>) for the exact scope, evidence, budgets and limitations.
+
+### Run
+
+Install dependencies with `npm install`, start a compatible Minecraft Java server, and configure its host, port, version, agent names and model credentials. The current integration evidence uses Java 1.20.1. The checked-in [production configuration](<config/mct-mvp/new-runtime-production.json>) has **no goal**: starting it connects and observes, without model decisions or an implicit task.
+
+```powershell
+# Default: connect the configured production runtime, with no autonomous goal.
+npm start
+
+# Explicit single-agent typed position goal (edit server/model/target first).
+$env:MCT_RUNTIME_CONFIG = 'config/mct-mvp/new-runtime-autonomous.example.json'
+npm start
+
+# Explicit two-agent typed resource goal (edit server/model/participants first).
+$env:MCT_RUNTIME_CONFIG = 'config/mct-mvp/new-runtime-unified.example.json'
+npm start
+```
+
+On POSIX shells use `MCT_RUNTIME_CONFIG=config/mct-mvp/new-runtime-unified.example.json npm start`. Both [single-agent](<config/mct-mvp/new-runtime-autonomous.example.json>) and [multi-agent](<config/mct-mvp/new-runtime-unified.example.json>) examples are complete typed-goal configurations; they are not recorded successful task runs. Configured model profiles use the provider's normal credential configuration; HTTP providers may use `model.apiKeyEnv`.
+
+### A goal is an immutable contract, not a boolean success flag
+
+```json
+{
+  "id": "goal:team-stone",
+  "objective": "Coordinate to hold four cobblestone in total",
+  "participants": ["MCT_A", "MCT_B"],
+  "acceptance": [
+    { "id": "stone", "type": "inventory", "subject": "aggregate", "item": "cobblestone", "min": 4, "dimension": "overworld" }
+  ],
+  "constraints": [
+    { "id": "health", "type": "health", "subject": "each", "min": 1, "dimension": "overworld" }
+  ],
+  "maxAgeMs": 5000
+}
+```
+
+Only host composition opens the Root. Model tools may request `verify_goal` with `input: {}`; they do not submit replacement criteria, observations or a claimed verdict. Every predicate has an explicit subject and dimension. Supported types are `inventory`, `position`, `health`, `food` and `block`. Task acceptance, preconditions and holds use that same typed registry. Historical task completion stays recorded even if materials are later consumed; current holds and the Root are checked against fresh independent world facts.
+
+### Host and lifecycle API
+
+Use [production-entry.js](<src/mct/runtime/production-entry.js>) for composition and [production-host.js](<src/mct/runtime/production-host.js>) for lifecycle:
+
+```js
+import { createProductionEntry } from './src/mct/runtime/production-entry.js';
+
+const entry = await createProductionEntry({ config });
+await entry.host.start();
+const done = entry.host.startGoal(rootContract); // or an already host-opened goal ID
+await entry.host.pause('checkpoint');
+await entry.host.resume();
+const result = await entry.host.goalCompletion; // resume installs a new session Promise
+await entry.host.stop();
+```
+
+The configuration accepts `agents: [{ agentId, minecraft, model?, runtime? }]` with shared base settings. Each participant has a launcher and controller; all share one Authority and Socket host. Pause retains the original controllers' notes/history/routes and existing plans, releases owned leases, and waits for physical SDK drain. Resume makes no automatic claim/retry/plan. Any participating bot disconnect stops the group. Root success requires stopping the other controllers, draining SDK work and an independent final Root check—not merely verified child tasks.
+
+`GroupBudget` aggregates decisions, tokens, actions and active duration across the group. It serializes model reservations, propagates an output-token cap, deduplicates actual usage by request ID, and freezes later model calls when usage is unknown. Provider-side usage is recorded rather than guessed. Message ACKs are per recipient: `received` means fetched; `consumed` requires full message content to have reached an accepted actual model request. Truncated or unsent inbox entries remain unconsumed.
+
+**Breaking migration:** old `AutonomousNavigationLoop` / `AutonomousTaskLoop`, `normalizeNavigationGoal`, `startNavigationGoal`, `stopNavigationGoal` and `navigationCompletion` are retired. Replace old `autonomy.goal.target/radius` with typed `acceptance`, and use `startGoal`, `stopGoal` and `goalCompletion`. `host.launcher` / `entry.launcher` remain first-agent observation aliases, not separate execution paths. Full protocol and migration examples are in [UNIFIED-GOALS-20261109](<docs/mct-mvp/UNIFIED-GOALS-20261109.md>).
+
+### Verification status
+
+- Final real Minecraft execution, **without an LLM**: [three deterministic integration scenarios passed](<run/evidence/run_unified-exec-2026-11-09T07-43-03-815Z-4753abaf/summary.json>) using the final implementation, including physical cancellation/drain and old-lease blocking.
+- Paid single-agent resource/navigation: [passed](<run/evidence/run_unified-single-2026-11-09T07-01-27-041Z/summary.json>), with model-created four-task dependencies, recovery and plan revision, actual crafting, typed child verification and independently checked final inventory/arrival. 49 requests, 975196 returned tokens, 9 action attempts.
+- Paid two-agent cooperation/navigation: [passed as a separate rendezvous scenario](<run/evidence/run_unified-multi-rendezvous-2026-11-09T07-40-36-038Z/summary.json>), with a shared committed plan, actually consumed messages, both agents moving, SDK drain and fresh final Root/server checks. A peer request canceled after candidate success returned no usage; known usage is a lower bound and the budget freezes further calls.
+- Two-agent material search/delivery is **not claimed successful**: [non-thinking budget stop](<run/evidence/run_unified-multi-2026-11-09T07-08-41-928Z/summary.json>) and [thinking output-limit stop](<run/evidence/run_unified-multi-2026-11-09T07-16-28-428Z/summary.json>) retain their original failed criteria.
+- Full final offline regression: [75 smoke scripts passed](<run/evidence/stone-set-regression-2026-11-09T07-47-50-275Z/regression-summary.json>). The [machine evidence summary](<run/evidence/full-unification-audit-20261109/completion-summary.json>) distinguishes world success, unknown billing usage, negative scenarios and [environment cleanup](<run/evidence/full-unification-audit-20261109/cleanup.json>).
+
+Budget examples are explicit conservative caps, not promised completion costs. Thinking-model output and input accumulation can exhaust them; the successful single-agent run used a 1200000 total-token cap and 8192 output cap. No existing local profile or default no-goal production configuration was changed to silently enable a paid run.
+
+To run focused offline checks:
+
+```powershell
+node tools/mct-rewrite/goal-rpc-unification-smoke.mjs
+node tools/mct-rewrite/multiagent-inbox-smoke.mjs
+node tools/mct-rewrite/multiagent-goal-host-smoke.mjs
+node tools/mct-rewrite/production-autonomy-smoke.mjs
+```
+
+## Legacy Mindcraft interface and upstream documentation
+
+The remaining upstream material is a **historical reference** for the original `main.js` / [settings.js](<settings.js>) interface. The legacy main entry has been retired from this checkout; follow the unified MCT commands above for current production use.
+
+> [!Caution]
+> Legacy coding mode can execute model-generated code. Its `allow_insecure_coding` option belongs to the legacy interface and is disabled by default; the unified goal tool registry does not expose arbitrary-code task predicates.
+
+# Legacy Getting Started
 ## Requirements
 
 - [Minecraft Java Edition](https://www.minecraft.net/en-us/store/minecraft-java-bedrock-edition-pc) (up to v1.21.11, recommend v1.21.6)
@@ -41,7 +130,7 @@ Do not connect this bot to public servers with coding enabled. This project allo
 
 5. Start a minecraft world and open it to LAN on localhost port `55916`
 
-6. Run `node main.js` from the installed directory
+6. In the original upstream checkout, `node main.js` launched the legacy interface. In this checkout that entry is retired; use the unified `npm start` / `MCT_RUNTIME_CONFIG` instructions above.
 
 If you encounter issues, check the [FAQ](https://github.com/mindcraft-bots/mindcraft/blob/main/FAQ.md) or find support on [discord](https://discord.gg/mp73p35dzC). We are currently not very responsive to github issues. To run tasks please refer to [Minecollab Instructions](minecollab.md#installation)
 
