@@ -6,7 +6,10 @@ import { checkLevelBlueprint, checkBlueprint } from '../tasks/construction_tasks
 import { runCheck } from '../tasks/goal_checks.js';
 import { listVotes } from '../mindserver_proxy.js';
 import { describeVote } from '../../mindcraft/votes.js';
+import { planQueries } from './plans.js';
 import { load } from 'cheerio';
+import { partitionNearbyPlayers } from '../library/nearby.js';
+import { describeNavigation } from '../library/navigation.js';
 
 const pad = (str) => {
     return '\n' + str + '\n';
@@ -14,9 +17,10 @@ const pad = (str) => {
 
 // queries are commands that just return strings and don't affect anything in the world
 export const queryList = [
+    ...planQueries,
     {
         name: "!stats",
-        description: "Get your bot's location, health, hunger, and time of day.", 
+        description: "Get your location, health, hunger, time, and your own navigation target, policy, progress, search/reset status and cancellation reason.",
         perform: function (agent) {
             let bot = agent.bot;
             let res = 'STATS';
@@ -53,14 +57,14 @@ export const queryList = [
             if (agent.isIdle())
                 action = 'Idle';
             res += `\- Current Action: ${action}`;
+            res += '\n- ' + describeNavigation(bot);
 
 
-            let players = world.getNearbyPlayerNames(bot);
-            let bots = convoManager.getInGameAgents().filter(b => b !== agent.name);
-            players = players.filter(p => !bots.includes(p));
+            const perception = partitionNearbyPlayers(world.getNearbyPlayerNames(bot), agent.name, convoManager.getInGameAgents());
 
-            res += '\n- Nearby Human Players: ' + (players.length > 0 ? players.join(', ') : 'None.');
-            res += '\n- Nearby Bot Players: ' + (bots.length > 0 ? bots.join(', ') : 'None.');
+            res += '\n- Nearby Human Players: ' + (perception.nearbyHumans.length > 0 ? perception.nearbyHumans.join(', ') : 'None.');
+            res += '\n- Nearby Bot Players: ' + (perception.nearbyBots.length > 0 ? perception.nearbyBots.join(', ') : 'None.');
+            res += '\n- Online Bot Roster (not a distance claim): ' + (perception.onlineBots.length > 0 ? perception.onlineBots.join(', ') : 'None.');
 
             res += '\n' + agent.bot.modes.getMiniDocs() + '\n';
             return pad(res);
@@ -185,16 +189,15 @@ export const queryList = [
         perform: function (agent) {
             let bot = agent.bot;
             let res = 'NEARBY_ENTITIES';
-            let players = world.getNearbyPlayerNames(bot);
-            let bots = convoManager.getInGameAgents().filter(b => b !== agent.name);
-            players = players.filter(p => !bots.includes(p));
+            const perception = partitionNearbyPlayers(world.getNearbyPlayerNames(bot), agent.name, convoManager.getInGameAgents());
 
-            for (const player of players) {
+            for (const player of perception.nearbyHumans) {
                 res += `\n- Human player: ${player}`;
             }
-            for (const bot of bots) {
+            for (const bot of perception.nearbyBots) {
                 res += `\n- Bot player: ${bot}`;
             }
+            res += `\n- Online bot roster (not nearby): ${perception.onlineBots.join(', ') || 'None.'}`;
 
             let nearbyEntities = world.getNearbyEntities(bot);
             let entityCounts = {};

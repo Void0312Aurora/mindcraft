@@ -115,7 +115,7 @@ export function parseCommandMessage(message) {
     const params = commandParams(command);
     const paramNames = commandParamNames(command);
 
-    if (args.length !== params.length)
+    if (!validArgCount(command, args.length))
         return argCountError(command, args.length);
 
     
@@ -215,17 +215,28 @@ function numParams(command) {
     return commandParams(command).length;
 }
 
+function requiredParams(command) {
+    const params = commandParams(command);
+    const firstOptional = params.findIndex(p => p.optional);
+    return firstOptional < 0 ? params.length : firstOptional;
+}
+
+function validArgCount(command, count) {
+    return count >= requiredParams(command) && count <= numParams(command);
+}
+
 // The wrong-count error, with how the call is written. Async run 13: three
 // "!groupMessage Have 13 spare oak logs..." with no parentheses or quotes, each
 // told only "was given 0 args, but requires 1 args".
 function argCountError(command, given) {
     const quoted = { int: false, float: false, boolean: false };
-    const example = commandParamNames(command).map((name, i) => {
+    const example = commandParamNames(command).slice(0, requiredParams(command)).map((name, i) => {
         const type = commandParams(command)[i].type;
         return quoted[type] === false ? name : `"${name}"`;
     });
     const usage = example.length ? `${command.name}(${example.join(', ')})` : command.name;
-    return `Command ${command.name} was given ${given} args, but requires ${numParams(command)} args. Use: ${usage}, with every string in straight double quotes "like this".`;
+    const count = requiredParams(command) === numParams(command) ? `${numParams(command)}` : `${requiredParams(command)}-${numParams(command)}`;
+    return `Command ${command.name} was given ${given} args, but requires ${count} args. Use: ${usage}, with every string in straight double quotes "like this".`;
 }
 
 export async function executeCommand(agent, message) {
@@ -239,7 +250,7 @@ export async function executeCommand(agent, message) {
         if (parsed.args) {
             numArgs = parsed.args.length;
         }
-        if (numArgs !== numParams(command))
+        if (!validArgCount(command, numArgs))
             return argCountError(command, numArgs);
         else {
             const result = await command.perform(agent, ...parsed.args);
@@ -270,7 +281,7 @@ export function getCommandDocs(agent) {
         if (command.params) {
             docs += 'Params:\n';
             for (let param in command.params) {
-                docs += `${param}: (${typeTranslations[command.params[param].type]??command.params[param].type}) ${command.params[param].description}\n`;
+                docs += `${param}: (${typeTranslations[command.params[param].type]??command.params[param].type}${command.params[param].optional ? ', optional' : ''}) ${command.params[param].description}\n`;
             }
         }
     }

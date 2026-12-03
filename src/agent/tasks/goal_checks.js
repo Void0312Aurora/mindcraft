@@ -130,7 +130,26 @@ const checks = {
         // a condition that fails decides it; one that cannot be seen leaves it open
         return { status: failed ? STATUS.notDone : unknown ? STATUS.unknown : STATUS.passed, lines };
     },
+
+    // The travel task: every team member stands within ARRIVAL_RADIUS blocks
+    // (horizontal) of the site. The team is this bot and the other agents in
+    // game (bot.teamNames, set by the agent). A teammate this bot cannot see,
+    // too far off for its entity to be loaded, is unknown, not "not there".
+    arrival: async (bot, site) => {
+        const team = [bot.username, ...(bot.teamNames?.() || [])];
+        const lines = [];
+        let failed = false, unknown = false;
+        for (const name of team) {
+            const pos = name === bot.username ? bot.entity?.position : bot.players?.[name]?.entity?.position;
+            if (!pos) { unknown = true; lines.push(`?    ${name}: too far away to see where they are.`); continue; }
+            const d = Math.hypot(pos.x - site.x, pos.z - site.z);
+            if (d <= ARRIVAL_RADIUS) lines.push(`ok   ${name} is ${d.toFixed(0)} blocks from ${at(site)}.`);
+            else { failed = true; lines.push(`FAIL ${name} is ${d.toFixed(0)} blocks from ${at(site)}; must be within ${ARRIVAL_RADIUS}.`); }
+        }
+        return { status: failed ? STATUS.notDone : unknown ? STATUS.unknown : STATUS.passed, lines };
+    },
 };
+export const ARRIVAL_RADIUS = 12;
 
 // Run a check and describe the result for the model. passed is true only for PASSED.
 export async function runCheck(bot, check) {

@@ -4,6 +4,9 @@ import convoManager from '../conversation.js';
 import { parseCheck, checkNames, checkInPrompt } from '../tasks/goal_checks.js';
 import { proposeEndGoal, endGoalByVote, voteWithCheck, closeOwnVote } from '../tasks/goal_vote.js';
 import { createVote } from '../mindserver_proxy.js';
+import { planActions } from './plans.js';
+import { coordinationActions } from './coordination.js';
+import { cancelNavigation } from '../library/navigation.js';
 
 
 function runAsAction (actionFn, resume = false, timeout = -1) {
@@ -29,6 +32,8 @@ function runAsAction (actionFn, resume = false, timeout = -1) {
 }
 
 export const actionsList = [
+    ...planActions,
+    ...coordinationActions,
     {
         name: '!newAction',
         description: 'Perform new and unknown custom behaviors that are not available as a command.', 
@@ -55,8 +60,13 @@ export const actionsList = [
     },
     {
         name: '!stop',
-        description: 'Force stop all actions and commands that are currently executing.',
-        perform: async function (agent) {
+        description: 'Force stop current actions. When changing a navigation decision, state why and what you intend next so the interruption remains explainable.',
+        params: {
+            reason: { type: 'string', optional: true, description: 'Why you chose to stop; default is unstated.' },
+            next_intent: { type: 'string', optional: true, description: 'What you intend to do next; default is unstated. This does not execute a new action.' },
+        },
+        perform: async function (agent, reason = '', next_intent = '') {
+            cancelNavigation(agent.bot, reason, next_intent);
             await agent.actions.stop();
             agent.clearBotLogs();
             agent.actions.cancelResume();
@@ -115,15 +125,17 @@ export const actionsList = [
     },
     {
         name: '!goToCoordinates',
-        description: 'Go to the given x, y, z location.',
+        description: 'Navigate to a target using a movement policy YOU choose. Coordinates identify standing blocks. Use mode "area" for horizontal travel/rendezvous when terrain height is unknown; y is then ignored. Use "position" for a specific height. Policy never escalates automatically after an unfinished preview. Read navigation progress in !stats before deciding to stop/retry.',
         params: {
             'x': {type: 'float', description: 'The x coordinate.', domain: [-Infinity, Infinity]},
             'y': {type: 'float', description: 'The y coordinate.', domain: [-64, 320]},
             'z': {type: 'float', description: 'The z coordinate.', domain: [-Infinity, Infinity]},
-            'closeness': {type: 'float', description: 'How close to get to the location.', domain: [0, Infinity]}
+            'closeness': {type: 'float', description: 'Radius in standing blocks; 0 means occupying the target block.', domain: [0, Infinity]},
+            'mode': {type: 'string', optional: true, description: '"position" (default): 3D radius; "area": horizontal x/z radius with no height constraint.'},
+            'policy': {type: 'string', optional: true, description: '"walk" (default): no digging/placing; "dig": allow harvesting with available tools; "build": allow placing; "dig_build": allow both. Choose based on your own observations, tools and materials.'}
         },
-        perform: runAsAction(async (agent, x, y, z, closeness) => {
-            return await skills.goToPosition(agent.bot, x, y, z, closeness);
+        perform: runAsAction(async (agent, x, y, z, closeness, mode = 'position', policy = 'walk') => {
+            return await skills.goToPosition(agent.bot, x, y, z, closeness, mode, policy);
         })
     },
     {
@@ -592,10 +604,10 @@ export const actionsList = [
     },
     {
         name: '!goToSurface',
-        description: 'Moves the bot to the highest block above it (usually the surface).',
-        params: {},
-        perform: runAsAction(async (agent) => {
-            return await skills.goToSurface(agent.bot);
+        description: 'Find nearby exposed ground in locally loaded terrain, excluding tree leaves, and attempt to reach it. Failure is reported if no ground is known or the selected ground is unreachable.',
+        params: { policy: {type: 'string', optional: true, description: '"walk" (default), "dig", "build", or "dig_build"; no automatic escalation.'} },
+        perform: runAsAction(async (agent, policy = 'walk') => {
+            return await skills.goToSurface(agent.bot, policy);
         })
     },
     {
